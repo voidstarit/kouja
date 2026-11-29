@@ -83,6 +83,7 @@ jobs:
           test -f "${STAGE}/config.example.yaml"
           test -f "${STAGE}/kouja-init.sh"
           test -f "${STAGE}/deploy/install/install.sh"
+          test -x "${STAGE}/deploy/debian-install.sh"
           test -f "${STAGE}/deploy/systemd/kouja-agent.service"
           test -f "${STAGE}/deploy/systemd/kouja-backup.service"
           test -f "${STAGE}/deploy/systemd/kouja-backup.timer"
