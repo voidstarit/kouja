@@ -202,8 +202,12 @@ RBAC, controller Deployment, and node DaemonSet. It expects:
   DaemonSet projection must use the matching per-node Secret in production;
 * the `KoujaVolumePlacement` CRD from
   `deploy/kubernetes/crd-koujavolumeplacement.yaml`;
-* images `kouja/csi-controller:e2e` and `kouja/csi-node:e2e`, or the equivalent
-  production image names;
+* the published `csi-controller` image for the Deployment and a node image for
+  the DaemonSet (the combined `csi-driver` image carries both), or locally
+  built images;
+* `fsGroup: 65532` on the controller Pod: the controller image is unprivileged
+  and needs that group to create the CSI socket in the shared `emptyDir`; the
+  sample manifest sets it;
 * an iSCSI initiator daemon on each node (`iscsid`) and the `iscsi_tcp` kernel
   module for the iSCSI path;
 * `ktls-utils`/`tlshd` installed and active on every node that uses the

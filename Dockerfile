@@ -1,13 +1,22 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage build for the kouja command suite.
+# Three runtime images are built from this file:
 #
-# The image contains every executable built from ./cmd/... (agent, backup,
-# restore, CSI controller/node, and the Terraform provider). The agent and CSI
-# node are host-level services: they manage LVM volume groups, write LIO and
-# nvmet configfs trees, and run as root. The runtime image therefore includes
-# the client tooling those commands shell out to, but it still needs the host's
-# kernel modules, configfs, and block devices to do useful work.
+#   docker build --target kouja-agent    -t kouja-agent    .
+#   docker build --target csi-controller -t csi-controller .
+#   docker build --target csi-driver     -t csi-driver     .
+#
+# kouja-agent contains the host-side commands (kouja-agent, kouja-backup, and
+# kouja-restore). csi-driver contains the Kubernetes CSI controller and node
+# plugins. csi-controller is the control-plane-only image for the Kubernetes
+# Deployment: it speaks gRPC over the CSI socket and mTLS to the agents, never
+# touches block devices, and runs unprivileged.
+#
+# The agent and CSI node are host-level services: they manage LVM volume
+# groups, write LIO and nvmet configfs trees, and run as root. Those images
+# therefore include the client tooling those commands shell out to, but they
+# still need the host's kernel modules, configfs, and block devices to do
+# useful work.
 
 ARG ALPINE_VERSION=3.24
 ARG GO_VERSION=1.26
@@ -27,9 +36,10 @@ COPY web ./web
 RUN npm --prefix web run build
 
 # ---------------------------------------------------------------------------
-# Compile every command statically so the runtime image needs no toolchain.
+# Compile the host-side commands statically. Only these three binaries are
+# present in the kouja-agent image.
 # ---------------------------------------------------------------------------
-FROM golang:${GO_VERSION}-alpine AS build
+FROM golang:${GO_VERSION}-alpine AS build-agent
 
 RUN apk add --no-cache ca-certificates git
 
@@ -43,26 +53,46 @@ COPY . .
 # Copy it after the source so the freshly built bundle always wins.
 COPY --from=ui /src/internal/adminui/assets/ /src/internal/adminui/assets/
 
-# Build all commands under ./cmd, matching the release Makefile: the agent and
-# Terraform provider receive the build version through ldflags.
 ARG VERSION=dev
 RUN set -eux; \
-    for package in $(go list ./cmd/...); do \
+    for package in ./cmd/kouja-agent ./cmd/kouja-backup ./cmd/kouja-restore; do \
         name="$(basename "${package}")"; \
-        extra=""; \
-        case "${name}" in \
-            kouja-agent) extra="-X main.agentVersion=${VERSION}" ;; \
-            terraform-provider-kouja) extra="-X main.version=${VERSION}" ;; \
-        esac; \
+        ldflags="-s -w"; \
+        if [ "${name}" = "kouja-agent" ]; then \
+            ldflags="${ldflags} -X main.agentVersion=${VERSION}"; \
+        fi; \
         CGO_ENABLED=0 GOOS=linux go build -trimpath \
-            -ldflags "-s -w ${extra}" \
+            -ldflags "${ldflags}" \
             -o "/out/${name}" "${package}"; \
     done
 
 # ---------------------------------------------------------------------------
-# Runtime image.
+# Compile the Kubernetes CSI commands statically. The CSI binaries do not
+# embed the admin UI, so this stage skips the Node build.
 # ---------------------------------------------------------------------------
-FROM alpine:${ALPINE_VERSION}
+FROM golang:${GO_VERSION}-alpine AS build-csi
+
+RUN apk add --no-cache ca-certificates git
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN set -eux; \
+    for package in ./cmd/kouja-csi-controller ./cmd/kouja-csi-node; do \
+        name="$(basename "${package}")"; \
+        CGO_ENABLED=0 GOOS=linux go build -trimpath \
+            -ldflags "-s -w" \
+            -o "/out/${name}" "${package}"; \
+    done
+
+# ---------------------------------------------------------------------------
+# Runtime packages shared by both images.
+# ---------------------------------------------------------------------------
+FROM alpine:${ALPINE_VERSION} AS runtime
 
 # lvm2 provides the LVM report/scan/display tools (pvs, vgs, lvs, pvscan,
 # vgscan, lvscan, pvdisplay, vgdisplay, lvdisplay, lvmdiskscan) and the
@@ -90,8 +120,55 @@ RUN apk upgrade --no-cache \
     && mkdir -p /etc/kouja /var/lib/kouja \
     && chmod 0700 /etc/kouja /var/lib/kouja
 
-COPY --from=build /out/ /usr/local/bin/
+# ---------------------------------------------------------------------------
+# Control-plane-only CSI controller image for the Kubernetes Deployment.
+#
+# The controller needs neither the host tooling installed in the runtime stage
+# nor privilege: it serves the CSI socket and calls the kouja agents over mTLS.
+# It runs as UID/GID 65532, so the Pod must set fsGroup 65532 to let it create
+# /csi/csi.sock in the shared emptyDir.
+# ---------------------------------------------------------------------------
+FROM alpine:${ALPINE_VERSION} AS csi-controller
+
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates \
+    && addgroup -S -g 65532 kouja \
+    && adduser -S -D -H -u 65532 -G kouja kouja
+
+COPY --from=build-csi /out/kouja-csi-controller /usr/local/bin/kouja-csi-controller
+
+STOPSIGNAL SIGTERM
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/kouja-csi-controller"]
+
+# ---------------------------------------------------------------------------
+# Combined Kubernetes CSI driver image.
+# ---------------------------------------------------------------------------
+FROM runtime AS csi-driver
+
+COPY --from=build-csi /out/ /usr/local/bin/
 COPY deploy/kubernetes/csi/entrypoint-node.sh /usr/local/bin/entrypoint-node.sh
+COPY deploy/kubernetes/csi/entrypoint-csi.sh /usr/local/bin/entrypoint-csi.sh
+RUN chmod 0755 /usr/local/bin/*
+
+STOPSIGNAL SIGTERM
+
+# The CSI node must run as root to connect targets, format filesystems, and
+# mount block devices.
+USER root
+
+# The image contains both plugins. The entrypoint defaults to the controller
+# and accepts "node" as its first argument to run the node plugin.
+ENTRYPOINT ["/usr/local/bin/entrypoint-csi.sh"]
+
+# ---------------------------------------------------------------------------
+# Host-side kouja-agent image.
+# ---------------------------------------------------------------------------
+FROM runtime AS kouja-agent
+
+COPY --from=build-agent /out/ /usr/local/bin/
 COPY deploy/config.example.yaml /usr/share/kouja/config.example.yaml
 RUN chmod 0755 /usr/local/bin/*
 
@@ -104,10 +181,10 @@ EXPOSE 9443 9444 3260 4420 9100
 
 STOPSIGNAL SIGTERM
 
-# The agent and CSI node must run as root to manage LVM, configfs, and mounts.
+# The agent must run as root to manage LVM, configfs, and mounts.
 USER root
 
-# No ENTRYPOINT keeps the image usable for every command:
+# No ENTRYPOINT keeps the image usable for every host-side command:
 #   docker run --rm IMAGE kouja-backup -config /etc/kouja/config.yaml
 # The default command is the agent.
 CMD ["/usr/local/bin/kouja-agent", "-config", "/etc/kouja/config.yaml"]

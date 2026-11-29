@@ -158,6 +158,10 @@ spec:
         app: kouja-csi-controller
     spec:
       serviceAccountName: kouja-csi-controller
+      # The controller image runs as UID/GID 65532 and must be able to create
+      # /csi/csi.sock in the shared emptyDir.
+      securityContext:
+        fsGroup: 65532
       containers:
         - name: csi-provisioner
           image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
@@ -185,8 +189,18 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: kouja-controller
-          image: kouja/csi-controller:e2e
-          imagePullPolicy: IfNotPresent
+          # Control-plane-only image: unprivileged, no host block device or LVM
+          # tooling. Pin an immutable release tag instead of :latest.
+          image: ghcr.io/voidstarit/csi-controller:latest
+          imagePullPolicy: Always
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - --endpoint=unix:///csi/csi.sock
             - --hosts=10.10.0.1:9443
