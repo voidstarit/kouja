@@ -61,6 +61,7 @@ release: ui
 	install -m 0644 deploy/config.example.yaml "$(RELEASE_STAGE)/config.example.yaml"
 	install -m 0755 deploy/kouja-init.sh "$(RELEASE_STAGE)/kouja-init.sh"
 	install -m 0755 deploy/install/install.sh "$(RELEASE_STAGE)/deploy/install/install.sh"
+	install -m 0755 deploy/debian-install.sh "$(RELEASE_STAGE)/deploy/debian-install.sh"
 	install -m 0644 deploy/systemd/* "$(RELEASE_STAGE)/deploy/systemd/"
 	install -m 0644 README.md LICENSE "$(RELEASE_STAGE)/"
 	install -m 0644 docs/*.md "$(RELEASE_STAGE)/docs/"
@@ -91,7 +92,7 @@ test-bdd:
 	$(GO) test -v ./test/bdd
 
 lint:
-	bash -n deploy/kouja-init.sh deploy/install/install.sh
+	bash -n deploy/kouja-init.sh deploy/install/install.sh deploy/debian-install.sh
 	$(GO) vet $(GO_PACKAGES)
 	golangci-lint run $(GO_PACKAGES)
 

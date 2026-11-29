@@ -50,6 +50,7 @@ kouja-v0.1.0-linux-amd64/
   config.example.yaml
   kouja-init.sh
   deploy/install/install.sh
+  deploy/debian-install.sh
   deploy/systemd/
   docs/
   README.md
