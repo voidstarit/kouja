@@ -25,6 +25,9 @@ var _ = Describe("unit tests", func() {
 	It("TestInvalidFileAndBootID", func() {
 		bddTestInvalidFileAndBootID(GinkgoTB())
 	})
+	It("TestBootStateDetectsChanges", func() {
+		bddTestBootStateDetectsChanges(GinkgoTB())
+	})
 	It("TestHostIDErrorPaths", func() {
 		bddTestHostIDErrorPaths(GinkgoTB())
 	})

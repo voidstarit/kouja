@@ -17,13 +17,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/voidstarit/kouja/gen/kouja/v1"
 	"github.com/voidstarit/kouja/internal/config"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
 func writeTestCertificates(t testing.TB) (caFile, serverCert, serverKey, clientCert, clientKey string) {
@@ -120,7 +123,8 @@ func bddTestServerServesGRPCAndHTTPOnOneTLSListener(t testing.TB) {
 	cfg.Listen.TLS.ClientCAFile = caFile
 	volumeService := NewVolumeService(nil, nil, nil, nil, ServiceOptions{HostUUID: "host-1", AgentVersion: "test", APIVersion: "v1"})
 	adminService := NewAdminService(nil, nil)
-	server, err := NewServer(cfg, volumeService, adminService)
+	var ready atomic.Bool
+	server, err := NewServer(cfg, volumeService, adminService, WithReadiness(ready.Load))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -158,6 +162,33 @@ func bddTestServerServesGRPCAndHTTPOnOneTLSListener(t testing.TB) {
 		t.Fatalf("HTTP response %d: %s", response.StatusCode, body)
 	}
 
+	response, err = httpClient.Get("https://" + address + "/readyz")
+	if err != nil {
+		t.Fatalf("HTTP readyz: %v", err)
+	}
+	body, _ = io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("Retry-After") != "5" {
+		t.Fatalf("readyz before reconciliation = %d, retry-after %q: %s",
+			response.StatusCode, response.Header.Get("Retry-After"), body)
+	}
+
+	request, err := http.NewRequest(http.MethodPost, "https://"+address+"/v1/volumes", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err = httpClient.Do(request)
+	if err != nil {
+		t.Fatalf("HTTP mutation before reconciliation: %v", err)
+	}
+	body, _ = io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("Retry-After") != "5" {
+		t.Fatalf("mutation before reconciliation = %d, retry-after %q: %s",
+			response.StatusCode, response.Header.Get("Retry-After"), body)
+	}
+
 	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
 		t.Fatalf("gRPC client: %v", err)
@@ -165,6 +196,22 @@ func bddTestServerServesGRPCAndHTTPOnOneTLSListener(t testing.TB) {
 	defer func() { _ = connection.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if _, err := koujav1.NewVolumeServiceClient(connection).ExportVolume(ctx, &koujav1.ExportVolumeRequest{VolumeId: "vol1"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("gRPC mutation before reconciliation = %v, want Unavailable", err)
+	}
+
+	ready.Store(true)
+	server.SetReady(true)
+	response, err = httpClient.Get("https://" + address + "/readyz")
+	if err != nil {
+		t.Fatalf("HTTP readyz after reconciliation: %v", err)
+	}
+	body, _ = io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
+		t.Fatalf("readyz after reconciliation = %d: %s", response.StatusCode, body)
+	}
+
 	info, err := koujav1.NewVolumeServiceClient(connection).GetInfo(ctx, &koujav1.GetInfoRequest{})
 	if err != nil {
 		t.Fatalf("gRPC GetInfo: %v", err)

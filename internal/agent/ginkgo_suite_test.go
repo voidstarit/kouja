@@ -93,6 +93,21 @@ var _ = Describe("unit tests", func() {
 	It("TestVerifyVGsRejectsUUIDMismatch", func() {
 		bddTestVerifyVGsRejectsUUIDMismatch(GinkgoTB())
 	})
+	It("TestRestoreExportsAfterBootChange", func() {
+		bddTestRestoreExportsAfterBootChange(GinkgoTB())
+	})
+	It("TestRestoreExportsSkipsUnchangedBoot", func() {
+		bddTestRestoreExportsSkipsUnchangedBoot(GinkgoTB())
+	})
+	It("TestRestoreExportsFailureMarksDrift", func() {
+		bddTestRestoreExportsFailureMarksDrift(GinkgoTB())
+	})
+	It("TestRestoreExportsMarksAbsentLVDrift", func() {
+		bddTestRestoreExportsMarksAbsentLVDrift(GinkgoTB())
+	})
+	It("TestActivateManagedLVs", func() {
+		bddTestActivateManagedLVs(GinkgoTB())
+	})
 	It("TestCreateVolumeBuildsCanonicalIntent", func() {
 		bddTestCreateVolumeBuildsCanonicalIntent(GinkgoTB())
 	})

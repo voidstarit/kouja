@@ -104,7 +104,13 @@ func (backend *commandBackend) Activate(ctx context.Context, vg, lvName string) 
 	if _, err := backend.run(ctx, "lvchange", "--activate", "y", vg+"/"+lvName); err != nil {
 		return err
 	}
-	return backend.settle(ctx)
+	if err := backend.settle(ctx); err != nil {
+		return err
+	}
+	if _, err := backend.waitForDevice(ctx, vg, lvName, 0); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (backend *commandBackend) Observe(ctx context.Context, vg, lvName string) (LV, error) {
