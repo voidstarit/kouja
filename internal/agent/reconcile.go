@@ -29,8 +29,9 @@ func NewReconciler(store *state.Store, lvmBackend lvm.Backend, exporters map[str
 	}
 }
 
+// Run starts the periodic reconciliation loop. The caller performs the
+// startup reconciliation explicitly before the agent reports ready.
 func (reconciler *Reconciler) Run(ctx context.Context) {
-	reconciler.reconcileAndLog(ctx)
 	ticker := time.NewTicker(reconciler.interval)
 	defer ticker.Stop()
 	for {

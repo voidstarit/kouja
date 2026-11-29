@@ -279,3 +279,45 @@ func bddTestHostIDInvalidStoredSetting(t testing.TB) {
 		t.Fatal("nil store RecordBootID did not fail")
 	}
 }
+
+func bddTestBootStateDetectsChanges(t testing.TB) {
+	store := openState(t)
+	manager := New(filepath.Join(t.TempDir(), "host-id"), store)
+
+	bootState, err := manager.BootState(context.Background())
+	if err != nil {
+		t.Fatalf("BootState: %v", err)
+	}
+	if !bootState.Changed || bootState.Previous != "" || bootState.Current == "" {
+		t.Fatalf("initial boot state = %#v", bootState)
+	}
+
+	if _, err := manager.RecordBootID(context.Background()); err != nil {
+		t.Fatalf("RecordBootID: %v", err)
+	}
+	bootState, err = manager.BootState(context.Background())
+	if err != nil {
+		t.Fatalf("BootState after record: %v", err)
+	}
+	if bootState.Changed || bootState.Previous != bootState.Current {
+		t.Fatalf("unchanged boot state = %#v", bootState)
+	}
+
+	if err := store.Transact(context.Background(), func(tx state.Tx) error {
+		return tx.PutSetting(BootIDSetting, uuid.NewString())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bootState, err = manager.BootState(context.Background())
+	if err != nil {
+		t.Fatalf("BootState after change: %v", err)
+	}
+	if !bootState.Changed {
+		t.Fatalf("changed boot state = %#v", bootState)
+	}
+
+	nilStore := New(filepath.Join(t.TempDir(), "host-id"), nil)
+	if _, err := nilStore.BootState(context.Background()); err == nil {
+		t.Fatal("nil store BootState did not fail")
+	}
+}

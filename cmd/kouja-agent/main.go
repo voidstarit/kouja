@@ -81,9 +81,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if _, err := hostManager.RecordBootID(context.Background()); err != nil {
+	bootState, err := hostManager.BootState(context.Background())
+	if err != nil {
 		return err
 	}
+	logger.Info("startup boot state", "boot_id", bootState.Current,
+		"previous_boot_id", bootState.Previous, "changed", bootState.Changed)
 
 	credentials, err := credential.Open(store, cfg.SecretKeyFile)
 	if err != nil {
@@ -95,9 +98,7 @@ func run() error {
 	)
 	iscsi := target.NewISCSI(target.NewConfigFS(""))
 	nvme := target.NewNVMe(target.NewConfigFS(""))
-	if err := agent.InitializeVGs(context.Background(), store, lvmBackend, cfg.EffectiveVGs()); err != nil {
-		return err
-	}
+	exporters := map[string]target.Exporter{"iscsi": iscsi, "nvme-tcp": nvme}
 	vgClassGate := &sync.Mutex{}
 	classMap := agent.NewClassMap(cfg.Storage.Classes, *configPath)
 	vgManager := agent.NewVGManager(store, lvmBackend, classMap)
@@ -177,7 +178,7 @@ func run() error {
 		return err
 	}
 	adminOptions := []agent.AdminOption{
-		agent.WithTargetExporters(map[string]target.Exporter{"iscsi": iscsi, "nvme-tcp": nvme}),
+		agent.WithTargetExporters(exporters),
 		agent.WithCredentialManager(credentials),
 		agent.WithDriftRetrier(manager),
 		agent.WithStorageClasses(cfg.Storage.Classes),
@@ -239,6 +240,31 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	shutdownAdmin := func() {
+		if adminServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = adminServer.Shutdown(shutdownCtx)
+			cancel()
+		}
+	}
+	shutdownMetrics := func() {
+		if metricsServer == nil {
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = metricsServer.Shutdown(shutdownCtx)
+		cancel()
+		if metricsDone != nil {
+			<-metricsDone
+		}
+	}
+	shutdown := func() {
+		ready.Store(false)
+		server.SetReady(false)
+		shutdownAdmin()
+		shutdownMetrics()
+		server.Stop()
+	}
 	certDone := make(chan struct{})
 	go func() {
 		defer close(certDone)
@@ -246,15 +272,75 @@ func run() error {
 			logger.Error("certificate cleanup stopped", "error", err)
 		}
 	}()
-	reconciler := agent.NewReconciler(store, lvmBackend, map[string]target.Exporter{
-		"iscsi": iscsi, "nvme-tcp": nvme,
-	}, time.Duration(cfg.State.ReconcileIntervalSeconds)*time.Second)
+	abort := func() {
+		stop()
+		shutdown()
+		<-certDone
+	}
+	fail := func(err error) error {
+		abort()
+		return err
+	}
+	reconciler := agent.NewReconciler(store, lvmBackend, exporters,
+		time.Duration(cfg.State.ReconcileIntervalSeconds)*time.Second)
+
+	logger.Info("agent listening", "address", cfg.Listen.Address, "host_uuid", hostUUID)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve() }()
+
+	// Serve before reconciliation so /readyz and the gRPC health service can
+	// report 503/NOT_SERVING while the host rebuilds its data path.
+	if err := agent.InitializeVGs(ctx, store, lvmBackend, cfg.EffectiveVGs()); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			abort()
+			return nil
+		}
+		return fail(fmt.Errorf("startup VG verification: %w", err))
+	}
+	if err := agent.ActivateManagedLVs(ctx, store, lvmBackend); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			abort()
+			return nil
+		}
+		return fail(fmt.Errorf("startup LV activation: %w", err))
+	}
+	if err := agent.RestoreExports(ctx, agent.RestoreOptions{
+		Store: store, LVM: lvmBackend, Credentials: credentials, Exporters: exporters,
+		BootChanged: bootState.Changed,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			abort()
+			return nil
+		}
+		return fail(fmt.Errorf("startup export restore: %w", err))
+	}
+	if err := reconciler.Reconcile(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			abort()
+			return nil
+		}
+		return fail(fmt.Errorf("startup reconciliation: %w", err))
+	}
+	if _, err := hostManager.RecordBootID(ctx); err != nil {
+		return fail(fmt.Errorf("record boot id: %w", err))
+	}
+	select {
+	case err := <-serveErr:
+		abort()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+		return nil
+	default:
+	}
+
+	ready.Store(true)
+	server.SetReady(true)
 	reconcileDone := make(chan struct{})
 	go func() {
 		defer close(reconcileDone)
 		reconciler.Run(ctx)
 	}()
-	ready.Store(true)
 	if adminServer != nil {
 		if err := adminServer.MarkRunning(); err != nil {
 			logger.Error("write last-good configuration", "error", err)
@@ -268,31 +354,11 @@ func run() error {
 			}
 		}()
 	}
-	logger.Info("agent listening", "address", cfg.Listen.Address, "host_uuid", hostUUID)
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.Serve() }()
-	shutdownAdmin := func() {
-		if adminServer != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = adminServer.Shutdown(shutdownCtx)
-			cancel()
-		}
-	}
-
-	shutdownMetrics := func() {
-		if metricsServer == nil {
-			return
-		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = metricsServer.Shutdown(shutdownCtx)
-		cancel()
-		if metricsDone != nil {
-			<-metricsDone
-		}
-	}
 
 	select {
 	case <-ctx.Done():
+		ready.Store(false)
+		server.SetReady(false)
 		shutdownAdmin()
 		shutdownMetrics()
 		server.GracefulStop()
@@ -301,6 +367,8 @@ func run() error {
 		return nil
 	case err := <-serveErr:
 		ready.Store(false)
+		server.SetReady(false)
+		stop()
 		shutdownAdmin()
 		shutdownMetrics()
 		server.Stop()

@@ -199,6 +199,44 @@ func ReadBootID(path string) (string, error) {
 	return value, nil
 }
 
+// BootState compares the running kernel boot ID with the last value recorded
+// in the database. A missing stored value counts as a change so an older
+// database without boot tracking still restores its recorded exports.
+type BootState struct {
+	Current  string
+	Previous string
+	Changed  bool
+}
+
+func (manager *Manager) BootState(ctx context.Context) (BootState, error) {
+	if manager.store == nil {
+		return BootState{}, fmt.Errorf("%w: state store is required", ErrInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	current, err := ReadBootID("")
+	if err != nil {
+		return BootState{}, err
+	}
+	bootState := BootState{Current: current}
+	if err := manager.store.Transact(ctx, func(tx state.Tx) error {
+		value, err := tx.GetSetting(BootIDSetting)
+		if errors.Is(err, state.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		bootState.Previous = value
+		return nil
+	}); err != nil {
+		return BootState{}, err
+	}
+	bootState.Changed = bootState.Previous == "" || bootState.Previous != bootState.Current
+	return bootState, nil
+}
+
 func (manager *Manager) RecordBootID(ctx context.Context) (string, error) {
 	if manager.store == nil {
 		return "", fmt.Errorf("%w: state store is required", ErrInvalid)

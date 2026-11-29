@@ -16,6 +16,7 @@ import (
 	"github.com/voidstarit/kouja/gen/kouja/v1"
 	"github.com/voidstarit/kouja/internal/config"
 	"github.com/voidstarit/kouja/internal/observability"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func agentTLSFiles(t testing.TB) (string, string, string) {
@@ -82,7 +83,35 @@ func bddTestNewServerLifecycleAndErrors(t testing.TB) {
 	if server.Address() == nil {
 		t.Fatal("server has no address")
 	}
+	health, err := server.health.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil || health.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("initial health = %v, %v", health.GetStatus(), err)
+	}
+	server.SetReady(false)
+	health, err = server.health.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil || health.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("not-ready health = %v, %v", health.GetStatus(), err)
+	}
+	server.SetReady(true)
+	health, err = server.health.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil || health.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("ready health = %v, %v", health.GetStatus(), err)
+	}
 	server.Stop()
+
+	unready, err := NewServer(&cfg,
+		&koujav1.UnimplementedVolumeServiceServer{},
+		&koujav1.UnimplementedAdminServiceServer{},
+		WithReadiness(func() bool { return false }),
+	)
+	if err != nil {
+		t.Fatalf("NewServer unready: %v", err)
+	}
+	health, err = unready.health.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil || health.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("unready initial health = %v, %v", health.GetStatus(), err)
+	}
+	unready.Stop()
 	server.GracefulStop()
 
 	bad := config.Default()

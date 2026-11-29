@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ type Server struct {
 	listener    net.Listener
 	tlsConfig   *tls.Config
 	ready       func() bool
+	health      *health.Server
 	metrics     *observability.Metrics
 	otel        *observability.OTel
 	revocations RevocationChecker
@@ -91,8 +93,9 @@ func NewServer(cfg *config.Config, volumeService koujav1.VolumeServiceServer, ad
 	koujav1.RegisterVolumeServiceServer(grpcServer, volumeService)
 	koujav1.RegisterAdminServiceServer(grpcServer, adminService)
 	healthServer := health.NewServer()
-	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(grpcServer, healthServer)
+	server.health = healthServer
+	server.setHealth(server.ready())
 
 	mux := runtime.NewServeMux()
 	if err := koujav1.RegisterVolumeServiceHandlerServer(context.Background(), mux, volumeService); err != nil {
@@ -114,8 +117,16 @@ func NewServer(cfg *config.Config, volumeService koujav1.VolumeServiceServer, ad
 				return
 			}
 		}
-		if strings.HasPrefix(request.Header.Get("Content-Type"), "application/grpc") {
+		contentType := request.Header.Get("Content-Type")
+		if strings.HasPrefix(contentType, "application/grpc") {
 			grpcServer.ServeHTTP(response, request)
+			return
+		}
+		if !server.ready() && request.Method != http.MethodGet {
+			response.Header().Set("Content-Type", "application/json")
+			response.Header().Set("Retry-After", "5")
+			response.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = response.Write([]byte(`{"code":14,"message":"agent: not ready","details":[]}`))
 			return
 		}
 		if request.URL.Path == "/healthz" {
@@ -125,6 +136,7 @@ func NewServer(cfg *config.Config, volumeService koujav1.VolumeServiceServer, ad
 		}
 		if request.URL.Path == "/readyz" {
 			if !server.ready() {
+				response.Header().Set("Retry-After", "5")
 				response.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = response.Write([]byte("not ready\n"))
 				return
@@ -150,6 +162,24 @@ func NewServer(cfg *config.Config, volumeService koujav1.VolumeServiceServer, ad
 	httpServer := &http.Server{Handler: handler, TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
 	server.http = httpServer
 	return server, nil
+}
+
+// SetReady updates the gRPC health status after startup reconciliation.
+// /readyz reads the readiness predicate supplied by WithReadiness; callers
+// should update that predicate and this status together.
+func (server *Server) SetReady(ready bool) {
+	server.setHealth(ready)
+}
+
+func (server *Server) setHealth(ready bool) {
+	if server.health == nil {
+		return
+	}
+	status := healthpb.HealthCheckResponse_NOT_SERVING
+	if ready {
+		status = healthpb.HealthCheckResponse_SERVING
+	}
+	server.health.SetServingStatus("", status)
 }
 
 func (server *Server) Serve() error {
@@ -216,7 +246,20 @@ func UnaryInterceptor(ctx context.Context, request any, info *grpc.UnaryServerIn
 	return interceptIdentity(ctx, request, info, handler, nil)
 }
 
+var readOnlyRPCMethods = map[string]struct{}{
+	"GetInfo": {}, "GetCapacity": {}, "GetVolume": {}, "ListVolumes": {},
+	"GetCredential": {}, "ListStorageClasses": {},
+	"ListVGs": {}, "ListOrphans": {}, "ListCertificates": {}, "GetCertificate": {},
+	"ListClasses": {}, "GetClass": {}, "GetVG": {},
+	"Check": {}, "Watch": {},
+}
+
 func (server *Server) unaryInterceptor(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if info != nil && server.ready != nil && !server.ready() {
+		if _, ok := readOnlyRPCMethods[path.Base(info.FullMethod)]; !ok {
+			return nil, status.Error(codes.Unavailable, "agent: not ready")
+		}
+	}
 	return interceptIdentity(ctx, request, info, handler, server.revocations)
 }
 
