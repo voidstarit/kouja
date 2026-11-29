@@ -71,6 +71,18 @@ jobs:
             exit 1
           fi
 
+      # This job builds the Dockerfile at the requested tag, not the one on the
+      # default branch. Old tags predate some targets, so check the stage exists
+      # before buildx reports "target stage ... could not be found".
+      - name: Verify Dockerfile target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if ! grep -Eqi "^FROM[[:space:]]+.*[[:space:]]AS[[:space:]]+${TARGET}[[:space:]]*$" Dockerfile; then
+            echo "::error file=Dockerfile::tag ${RELEASE_TAG} has no '${TARGET}' build target; image targets were added after this tag. Dispatch the images workflow with a newer release tag."
+            exit 1
+          fi
+
       - name: Resolve image name
         id: image
         run: |
