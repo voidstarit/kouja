@@ -546,24 +546,34 @@ The in-project CSI driver name is `kouja.csi.voidstarit.com`. It provides:
 
 ### Build the CSI images
 
-The Dockerfiles expect the corresponding binary in their build context:
+Release builds publish an unprivileged `csi-controller` image for the
+controller Deployment, plus a combined `csi-driver` image containing both
+plugins; see [Releases](docs/releases.md).
+
+The root `Dockerfile` compiles the controller and copies only that binary into
+a minimal image that runs as UID/GID 65532:
 
 ```sh
-mkdir -p build/csi-controller build/csi-node
+docker build --target csi-controller -t kouja/csi-controller:latest .
+```
 
-CGO_ENABLED=0 go build -trimpath -o build/csi-controller/kouja-csi-controller ./cmd/kouja-csi-controller
+The node plugin image is built from the node Dockerfile, which expects the
+binary in its build context:
+
+```sh
+mkdir -p build/csi-node
+
 CGO_ENABLED=0 go build -trimpath -o build/csi-node/kouja-csi-node ./cmd/kouja-csi-node
-
-cp deploy/kubernetes/csi/Dockerfile.controller build/csi-controller/Dockerfile
 cp deploy/kubernetes/csi/Dockerfile.node build/csi-node/Dockerfile
 cp deploy/kubernetes/csi/entrypoint-node.sh build/csi-node/
 
-docker build -t kouja/csi-controller:latest build/csi-controller
 docker build -t kouja/csi-node:latest build/csi-node
 ```
 
 Push the images to a registry reachable by the cluster, or load them into the
-node runtime.
+node runtime. The sample manifest points the controller at
+`ghcr.io/voidstarit/csi-controller:latest`; replace that with the tag you
+publish, or with the locally built tag.
 
 ### Prepare Kubernetes secrets
 
@@ -714,8 +724,8 @@ docs/                        design, kernel, CSI, and validation records
   node-failure, and expansion runs
 - [OpenTelemetry metrics](docs/observability.md) — per-LV pull metrics and
   configuration
-- [Releases](docs/releases.md) — tagging, static binary builds, and release
-  archives
+- [Releases](docs/releases.md) — tagging, static binary builds, release
+  archives, and container images
 - [Phase 0 readiness](docs/phase0.md) — kernel matrix and validation findings
 - [Target-manager decision](docs/decisions/target-manager.md) — why kouja uses
   direct configfs instead of targetcli/nvmetcli

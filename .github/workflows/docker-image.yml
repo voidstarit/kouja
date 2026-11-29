@@ -1,0 +1,166 @@
+name: Docker images
+
+# Builds the repository Dockerfile and pushes three images to GitHub Container
+# Registry:
+#
+#   ghcr.io/<owner>/kouja-agent    - kouja-agent, kouja-backup, kouja-restore
+#   ghcr.io/<owner>/csi-controller - kouja-csi-controller, unprivileged
+#   ghcr.io/<owner>/csi-driver     - kouja-csi-controller, kouja-csi-node
+#
+# The Release workflow calls this as a reusable workflow so the images are only
+# published after the release tests, archive, and GitHub release succeed. It
+# can also be dispatched directly to rebuild images for a tag without rerunning
+# the release job.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build (for example v0.1.0)."
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for example v0.1.0)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    name: Build ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: kouja-agent
+            target: kouja-agent
+            description: "Kouja host agent, backup, and restore commands"
+          - image: csi-controller
+            target: csi-controller
+            description: "Kouja CSI controller plugin for the Kubernetes Deployment (non-root)"
+          - image: csi-driver
+            target: csi-driver
+            description: "Kouja CSI controller and node plugins"
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      IMAGE_NAME: ${{ matrix.image }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.tag }}
+
+      - name: Validate release tag
+        run: |
+          case "${RELEASE_TAG}" in
+            v[0-9]*) ;;
+            *)
+              echo "release tag must start with v, got '${RELEASE_TAG}'" >&2
+              exit 1
+              ;;
+          esac
+          if ! git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" >/dev/null 2>&1; then
+            echo "release tag ${RELEASE_TAG} does not exist" >&2
+            exit 1
+          fi
+
+      - name: Resolve image name
+        id: image
+        run: |
+          owner="$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "name=ghcr.io/${owner}/${IMAGE_NAME}"
+            echo "revision=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compute image tags
+        id: tags
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          # Docker tags cannot contain the "+build" semver metadata suffix.
+          version="${version%%+*}"
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+            echo "release tag ${RELEASE_TAG} is not a semantic version" >&2
+            exit 1
+          fi
+          major="${version%%.*}"
+          remainder="${version#*.}"
+          minor="${remainder%%.*}"
+          prerelease=""
+          case "${version}" in
+            *-*) prerelease=1 ;;
+          esac
+          {
+            echo "version=${version}"
+            echo "tags<<TAGS"
+            # Re-add the v prefix with the sanitized version so a tag carrying
+            # semver build metadata (+build) never produces an invalid tag.
+            echo "${IMAGE}:v${version}"
+            echo "${IMAGE}:${version}"
+            if [ -z "${prerelease}" ]; then
+              echo "${IMAGE}:${major}.${minor}"
+              echo "${IMAGE}:latest"
+            fi
+            echo "TAGS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          pull: true
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ inputs.tag }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.image.outputs.revision }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+      - name: Summarize image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### ${IMAGE_NAME} image"
+            echo
+            echo "Pushed \`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "Tags:"
+            echo
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2,7 +2,8 @@
 
 The release workflow builds static Linux x86_64/amd64 binaries for every
 command under `cmd/`, packages them, and publishes the archive and checksums
-as a GitHub release.
+as a GitHub release. It also builds three `linux/amd64` container images and
+pushes them to GitHub Container Registry.
 
 ## Create a release
 
@@ -59,6 +60,72 @@ All Go binaries are built with `CGO_ENABLED=0`, `GOOS=linux`,
 `GOARCH=amd64`, `-trimpath`, and stripped with `-s -w`. The workflow verifies
 that each binary is statically linked and checks all SHA-256 checksums before
 publishing.
+
+## Container images
+
+After the archive is published, the `Release` workflow calls the reusable
+`Docker images` workflow to build the repository `Dockerfile` targets and push
+them to GitHub Container Registry:
+
+| Image | Contents |
+| --- | --- |
+| `ghcr.io/<owner>/kouja-agent` | `kouja-agent`, `kouja-backup`, `kouja-restore` |
+| `ghcr.io/<owner>/csi-controller` | `kouja-csi-controller` only; unprivileged, control plane |
+| `ghcr.io/<owner>/csi-driver` | `kouja-csi-controller`, `kouja-csi-node` |
+
+The `kouja-agent` image defaults to `kouja-agent` and can run any of the
+host-side commands:
+
+```sh
+docker run --rm ghcr.io/<owner>/kouja-agent:v0.2.0 kouja-backup -config /etc/kouja/config.yaml
+```
+
+The `csi-controller` image contains only `kouja-csi-controller` on an Alpine
+base with `ca-certificates`, and runs as UID/GID 65532. It has no LVM, iSCSI,
+or NVMe tooling and needs no host mounts, so it is the right image for the
+controller Deployment. The Pod must set `fsGroup: 65532` so the container can
+create `/csi/csi.sock` in the shared `emptyDir`; the sample manifest does this.
+
+The `csi-driver` image defaults to `kouja-csi-controller`. Pass `node` as the
+first argument to run the node plugin, or pass controller flags directly:
+
+```sh
+docker run --rm ghcr.io/<owner>/csi-driver:v0.2.0 node --help
+```
+
+For Kubernetes, use `csi-controller` for the controller Deployment and
+`csi-driver` (with `node` as the first node container argument) or a dedicated
+node image for the DaemonSet.
+
+For a `v0.2.0` release all images are published as:
+
+```text
+ghcr.io/<owner>/<image>:v0.2.0   # exact release tag
+ghcr.io/<owner>/<image>:0.2.0    # normalized semver
+ghcr.io/<owner>/<image>:0.2      # major.minor
+ghcr.io/<owner>/<image>:latest   # newest stable release
+```
+
+Prerelease tags such as `v0.3.0-rc.1` only receive the exact and normalized
+version tags, not `major.minor` or `latest`. Images are built for
+`linux/amd64`, matching the release archive.
+
+GHCR packages are private by default. Make each package public from its
+settings if anonymous pulls are required; otherwise authenticate with a token
+that has `read:packages`.
+
+To rebuild the images for an existing tag without rerunning the release checks,
+run **Actions → Docker images → Run workflow** and enter the tag. To build
+locally, use the target names:
+
+```sh
+docker build --target kouja-agent -t kouja-agent .
+docker build --target csi-controller -t csi-controller .
+docker build --target csi-driver -t csi-driver .
+```
+
+The Terraform provider remains a release archive asset and is not included in
+any image.
 
 ## Manual release build
 
