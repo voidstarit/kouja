@@ -185,30 +185,26 @@ func ActivateManagedLVs(ctx context.Context, store *state.Store, backend lvm.Bac
 	return nil
 }
 
-// RestoreOptions controls the startup restoration of exports recorded as
-// exported in SQLite. It is only applied when the kernel boot ID changed;
-// an unchanged boot ID leaves missing targets for the reconciler to mark as
-// drift, matching the no-automatic-repair rule.
+// RestoreOptions controls the restoration of exports recorded as exported in
+// SQLite. Startup always reconciles the recorded intent against the host;
+// a missing boot ID or a missing target is not a reason to leave a volume
+// unserved when its LV and credential are still present.
 type RestoreOptions struct {
 	Store       *state.Store
 	LVM         lvm.Backend
 	Credentials credential.Manager
 	Exporters   map[string]target.Exporter
-	BootChanged bool
 	Workers     int
 	Timeout     time.Duration
 	Now         func() time.Time
 }
 
-// RestoreExports recreates every export that SQLite records as exported after
-// a host reboot. Restores run with a bounded worker pool and a per-volume
-// timeout. A failed volume is marked drift and does not stop the others.
+// RestoreExports recreates every export that SQLite records as exported.
+// Restores run with a bounded worker pool and a per-volume timeout. A failed
+// volume is marked drift and does not stop the others.
 func RestoreExports(ctx context.Context, options RestoreOptions) error {
 	if options.Store == nil || options.LVM == nil || options.Credentials == nil {
 		return errors.New("agent: store, LVM backend, and credential manager are required for export restore")
-	}
-	if !options.BootChanged {
-		return nil
 	}
 	workers := options.Workers
 	if workers <= 0 {
@@ -228,7 +224,7 @@ func RestoreExports(ctx context.Context, options RestoreOptions) error {
 				if ctx.Err() != nil {
 					continue
 				}
-				if err := options.restoreVolume(ctx, volume); err != nil {
+				if _, err := options.restoreVolume(ctx, volume, false); err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						continue
 					}
@@ -254,9 +250,12 @@ send:
 	return ctx.Err()
 }
 
-func (options RestoreOptions) restoreVolume(parent context.Context, volume state.Volume) error {
+func (options RestoreOptions) restoreVolume(parent context.Context, volume state.Volume, recoverableOnly bool) (bool, error) {
 	if volume.State != "exported" && volume.State != "drift" {
-		return nil
+		return false, nil
+	}
+	if recoverableOnly && !state.RecoverableTargetDrift(volume.DriftReasons) {
+		return false, nil
 	}
 	timeout := options.Timeout
 	if timeout <= 0 {
@@ -282,29 +281,29 @@ func (options RestoreOptions) restoreVolume(parent context.Context, volume state
 		found = true
 		return nil
 	}); err != nil {
-		return err
+		return false, err
 	}
 	if !found {
-		return nil
+		return false, nil
 	}
 
 	observed, err := options.LVM.Observe(ctx, volume.VGName, volume.LVName)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return err
+			return false, err
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return options.markDrift(parent, volume, export, "target_absent", "RESTORE_TIMEOUT")
+			return false, options.markDrift(parent, volume, export, "target_absent", "RESTORE_TIMEOUT")
 		}
-		return options.markDrift(parent, volume, export, "lv_absent", "LV_ABSENT")
+		return false, options.markDrift(parent, volume, export, "lv_absent", "LV_ABSENT")
 	}
 	if volume.ActualSizeBytes != 0 && observed.SizeBytes != volume.ActualSizeBytes {
-		return options.markDrift(parent, volume, export, "size_mismatch", "SIZE_MISMATCH")
+		return false, options.markDrift(parent, volume, export, "size_mismatch", "SIZE_MISMATCH")
 	}
 
 	exporter := options.Exporters[export.Protocol]
 	if exporter == nil {
-		return options.markDrift(parent, volume, export, "target_absent", "EXPORTER_UNAVAILABLE")
+		return false, options.markDrift(parent, volume, export, "target_absent", "EXPORTER_UNAVAILABLE")
 	}
 
 	var stored state.Credential
@@ -314,16 +313,16 @@ func (options RestoreOptions) restoreVolume(parent context.Context, volume state
 		return err
 	}); err != nil {
 		if errors.Is(err, state.ErrNotFound) {
-			return options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_MISSING")
+			return false, options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_MISSING")
 		}
-		return err
+		return false, err
 	}
 	if stored.Protocol != export.Protocol {
-		return options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_PROTOCOL_MISMATCH")
+		return false, options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_PROTOCOL_MISMATCH")
 	}
 	plain, err := options.Credentials.Reveal(ctx, storedCredential(stored))
 	if err != nil {
-		return options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_UNAVAILABLE")
+		return false, options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_UNAVAILABLE")
 	}
 
 	spec := specForExport(volume, export)
@@ -331,15 +330,18 @@ func (options RestoreOptions) restoreVolume(parent context.Context, volume state
 		slog.Warn("startup target restore failed",
 			"volume_id", volume.VolumeID, "protocol", export.Protocol, "error", err)
 		options.cleanupFailedRestore(ctx, exporter, spec, volume)
-		return options.markDrift(parent, volume, export, "target_absent", "RESTORE_FAILED")
+		return false, options.markDrift(parent, volume, export, "target_absent", "RESTORE_FAILED")
 	}
 	if err := options.Credentials.Install(ctx, spec, storedCredential(stored)); err != nil {
 		slog.Warn("startup credential install failed",
 			"volume_id", volume.VolumeID, "protocol", export.Protocol, "error", err)
 		options.cleanupFailedRestore(ctx, exporter, spec, volume)
-		return options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_INSTALL_FAILED")
+		return false, options.markDrift(parent, volume, export, "target_absent", "CREDENTIAL_INSTALL_FAILED")
 	}
-	return options.markRestored(parent, volume, export)
+	if err := options.markRestored(parent, volume, export); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (options RestoreOptions) cleanupFailedRestore(ctx context.Context, exporter target.Exporter, spec target.ExportSpec, volume state.Volume) {

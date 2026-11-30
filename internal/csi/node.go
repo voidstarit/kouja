@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ type Node struct {
 
 	mu          sync.Mutex
 	connections map[string]connection
+	stateFile   string
 
 	agentEndpoint string
 	agentTLS      *tls.Config
@@ -51,6 +53,99 @@ func NewNode(nodeID, initiator, fsType string) *Node {
 		fsType = "ext4"
 	}
 	return &Node{NodeID: nodeID, Initiator: initiator, FsType: fsType, connections: map[string]connection{}}
+}
+
+// SetStateFile makes the node plugin persist its iSCSI/NVMe connection map so
+// NodeUnpublishVolume can still log out and delete the node entry after the
+// plugin process restarts. The file lives on the host via the kubelet mount.
+func (node *Node) SetStateFile(path string) error {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	node.stateFile = strings.TrimSpace(path)
+	if node.stateFile == "" {
+		return nil
+	}
+	data, err := os.ReadFile(node.stateFile) //nolint:gosec // operator-configured state file
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("csi: read connection state: %w", err)
+	}
+	var stored map[string]storedConnection
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return fmt.Errorf("csi: decode connection state: %w", err)
+	}
+	for volumeID, value := range stored {
+		node.connections[volumeID] = value.connection()
+	}
+	return nil
+}
+
+type storedConnection struct {
+	Protocol string `json:"protocol"`
+	Target   string `json:"target"`
+	Portal   string `json:"portal"`
+	LUN      string `json:"lun"`
+	Device   string `json:"device"`
+}
+
+func (value storedConnection) connection() connection {
+	return connection{
+		protocol: value.Protocol, target: value.Target, portal: value.Portal,
+		lun: value.LUN, device: value.Device,
+	}
+}
+
+func (node *Node) persistConnectionsLocked() error {
+	if node.stateFile == "" {
+		return nil
+	}
+	stored := make(map[string]storedConnection, len(node.connections))
+	for volumeID, value := range node.connections {
+		stored[volumeID] = storedConnection{
+			Protocol: value.protocol, Target: value.target, Portal: value.portal,
+			LUN: value.lun, Device: value.device,
+		}
+	}
+	data, err := json.Marshal(stored)
+	if err != nil {
+		return fmt.Errorf("csi: encode connection state: %w", err)
+	}
+	directory := filepath.Dir(node.stateFile)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("csi: create connection state directory: %w", err)
+	}
+	temp, err := os.CreateTemp(directory, ".connections-*")
+	if err != nil {
+		return fmt.Errorf("csi: create connection state file: %w", err)
+	}
+	tempPath := temp.Name()
+	cleanup := func() {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+	}
+	if err := temp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, node.stateFile); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
 }
 
 // SetAgent configures the node plugin's own mTLS client to the agent. The
@@ -147,12 +242,16 @@ func (node *Node) NodePublishVolume(ctx context.Context, request *csipb.NodePubl
 		args = append(args, "-o", "ro")
 	}
 	args = append(args, attached.device, request.GetTargetPath())
+	node.mu.Lock()
+	node.connections[request.GetVolumeId()] = attached
+	persistErr := node.persistConnectionsLocked()
+	node.mu.Unlock()
+	if persistErr != nil {
+		return nil, status.Error(codes.Internal, fmt.Sprintf("persist connection state: %v", persistErr))
+	}
 	if err := run(ctx, "mount", args...); err != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("mount %s: %v", attached.device, err))
 	}
-	node.mu.Lock()
-	node.connections[request.GetVolumeId()] = attached
-	node.mu.Unlock()
 	return &csipb.NodePublishVolumeResponse{}, nil
 }
 
@@ -168,7 +267,11 @@ func (node *Node) NodeUnpublishVolume(ctx context.Context, request *csipb.NodeUn
 	node.mu.Lock()
 	connection, found := node.connections[request.GetVolumeId()]
 	delete(node.connections, request.GetVolumeId())
+	persistErr := node.persistConnectionsLocked()
 	node.mu.Unlock()
+	if persistErr != nil {
+		slog.Warn("failed to persist CSI connection state", "error", persistErr)
+	}
 	if found {
 		switch connection.protocol {
 		case "nvme-tcp", "nvme", "nvme_tcp":
@@ -263,27 +366,76 @@ func (node *Node) NodeGetVolumeStats(ctx context.Context, request *csipb.NodeGet
 	}
 	info, err := os.Stat(request.GetVolumePath())
 	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "volume path: %v", err)
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: &csipb.VolumeCondition{
+			Abnormal: true, Message: "volume path is not accessible",
+		}}, nil
 	}
 	if !info.IsDir() {
 		return &csipb.NodeGetVolumeStatsResponse{}, nil
 	}
+	mounted, mountErr := isMounted(ctx, request.GetVolumePath())
+	if mountErr != nil {
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: &csipb.VolumeCondition{
+			Abnormal: true, Message: "volume mount state is unavailable",
+		}}, nil
+	}
+	if !mounted {
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: &csipb.VolumeCondition{
+			Abnormal: true, Message: "volume is not mounted",
+		}}, nil
+	}
+	if condition := volumeMountCondition(ctx, request.GetVolumePath()); condition != nil {
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: condition}, nil
+	}
 	output, err := commandOutput(ctx, "stat", "-f", "-c", "%b %f %a %S", request.GetVolumePath())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "statfs: %v", err)
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: &csipb.VolumeCondition{
+			Abnormal: true, Message: "filesystem statistics are unavailable",
+		}}, nil
 	}
 	fields := strings.Fields(output)
 	if len(fields) != 4 {
-		return nil, status.Error(codes.Internal, "unexpected statfs output")
+		return &csipb.NodeGetVolumeStatsResponse{VolumeCondition: &csipb.VolumeCondition{
+			Abnormal: true, Message: "filesystem statistics are malformed",
+		}}, nil
 	}
 	totalBlocks, _ := strconv.ParseInt(fields[0], 10, 64)
 	availableBlocks, _ := strconv.ParseInt(fields[2], 10, 64)
 	blockSize, _ := strconv.ParseInt(fields[3], 10, 64)
 	total := totalBlocks * blockSize
 	available := availableBlocks * blockSize
-	return &csipb.NodeGetVolumeStatsResponse{Usage: []*csipb.VolumeUsage{{
-		Total: total, Available: available, Used: total - available, Unit: csipb.VolumeUsage_BYTES,
-	}}}, nil
+	return &csipb.NodeGetVolumeStatsResponse{
+		Usage: []*csipb.VolumeUsage{{
+			Total: total, Available: available, Used: total - available, Unit: csipb.VolumeUsage_BYTES,
+		}},
+		VolumeCondition: &csipb.VolumeCondition{Abnormal: false},
+	}, nil
+}
+
+// volumeMountCondition reports an unhealthy mounted filesystem. A read-only
+// mount is the visible symptom of an aborted ext4 journal after the target
+// disappeared; external-health-monitor surfaces the condition as a pod event.
+func volumeMountCondition(ctx context.Context, path string) *csipb.VolumeCondition {
+	output, err := commandOutput(ctx, "findmnt", "-n", "-o", "SOURCE,OPTIONS", "-T", path)
+	if err != nil {
+		return &csipb.VolumeCondition{Abnormal: true, Message: "volume is not mounted"}
+	}
+	fields := strings.Fields(output)
+	if len(fields) < 2 {
+		return &csipb.VolumeCondition{Abnormal: true, Message: "volume mount information is incomplete"}
+	}
+	source, options := fields[0], fields[1]
+	if strings.HasPrefix(source, "/dev/") {
+		if _, err := os.Stat(source); err != nil {
+			return &csipb.VolumeCondition{Abnormal: true, Message: "volume backing device is missing"}
+		}
+	}
+	for _, option := range strings.Split(options, ",") {
+		if strings.TrimSpace(option) == "ro" {
+			return &csipb.VolumeCondition{Abnormal: true, Message: "filesystem is mounted read-only"}
+		}
+	}
+	return nil
 }
 
 func (node *Node) connectISCSI(ctx context.Context, request *csipb.NodePublishVolumeRequest) (connection, error) {

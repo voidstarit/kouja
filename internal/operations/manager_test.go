@@ -945,3 +945,57 @@ func bddTestResizeExportFailure(t testing.TB) {
 		t.Fatal("target resize failure did not fail")
 	}
 }
+
+func bddTestDeleteAndUnexportSurviveRecoverableTargetDrift(t testing.TB) {
+	setTargetDrift := func(t testing.TB, store *state.Store, owner string) {
+		t.Helper()
+		if err := store.Transact(context.Background(), func(tx state.Tx) error {
+			volume, err := tx.GetVolume(owner, "vol1")
+			if err != nil {
+				return err
+			}
+			volume.State = "drift"
+			volume.DriftReasons = []string{"target_absent", "acl_absent"}
+			return tx.PutVolume(volume)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manager, _, exporter, _, store := newTestManager(t)
+	create := createRequest(t, "vol1", "resource-1", 64<<20, true)
+	if _, err := manager.Run(context.Background(), create); err != nil {
+		t.Fatal(err)
+	}
+	setTargetDrift(t, store, create.Owner)
+	exporter.observation.TargetPresent = false
+	exporter.observation.ACLPresent = false
+	if _, err := manager.Run(context.Background(), Request{
+		Owner: create.Owner, VolumeID: "vol1", Action: ActionUnexport,
+		Intent: mustJSON(t, UnexportIntent{Force: true}),
+	}); err != nil {
+		t.Fatalf("unexport recoverable drift: %v", err)
+	}
+	volume, err := getVolume(t, store, create.Owner, "vol1")
+	if err != nil || volume.State != "available" || len(volume.DriftReasons) != 0 {
+		t.Fatalf("volume = %#v, %v", volume, err)
+	}
+
+	manager, _, exporter, _, store = newTestManager(t)
+	create = createRequest(t, "vol1", "resource-1", 64<<20, true)
+	if _, err := manager.Run(context.Background(), create); err != nil {
+		t.Fatal(err)
+	}
+	setTargetDrift(t, store, create.Owner)
+	exporter.observation.TargetPresent = false
+	exporter.observation.ACLPresent = false
+	if _, err := manager.Run(context.Background(), Request{
+		Owner: create.Owner, VolumeID: "vol1", Action: ActionDelete,
+		Intent: mustJSON(t, DeleteIntent{Force: true}),
+	}); err != nil {
+		t.Fatalf("delete recoverable drift: %v", err)
+	}
+	if _, err := getVolume(t, store, create.Owner, "vol1"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("volume remains after delete: %v", err)
+	}
+}

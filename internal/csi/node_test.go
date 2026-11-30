@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -15,7 +16,7 @@ func fakeCommands(t testing.TB) {
 	directory := t.TempDir()
 	scripts := map[string]string{
 		"mountpoint": "#!/bin/sh\nexit ${FAKE_MOUNTPOINT:-1}\n",
-		"findmnt":    "#!/bin/sh\ncase \"$*\" in *missing*|*not-mounted*) exit 1;; esac\ncase \"$*\" in *SOURCE,FSTYPE*) echo '/dev/sda ext4';; *) echo \"${FAKE_FSTYPE:-ext4}\";; esac\n",
+		"findmnt":    "#!/bin/sh\ncase \"$*\" in *missing*|*not-mounted*) exit 1;; esac\ncase \"$*\" in *SOURCE,OPTIONS*) echo \"${FAKE_MOUNT_SOURCE:-/dev/null} ${FAKE_MOUNT_OPTIONS:-rw,relatime}\";; *OPTIONS*) echo \"${FAKE_MOUNT_OPTIONS:-rw,relatime}\";; *SOURCE,FSTYPE*) echo '/dev/sda ext4';; *) echo \"${FAKE_FSTYPE:-ext4}\";; esac\n",
 		"mount":      "#!/bin/sh\nexit 0\n",
 		"umount":     "#!/bin/sh\nexit 0\n",
 		"resize2fs":  "#!/bin/sh\nexit 0\n",
@@ -257,5 +258,86 @@ func bddTestNodeSetAgentAndNoop(t testing.TB) {
 	}
 	if _, _, err := node.mountedDevice(context.Background(), "vol", "/not-mounted"); err == nil {
 		t.Fatal("unmounted device lookup did not fail")
+	}
+}
+
+func TestNodeVolumeStatsHealthCondition(t *testing.T) {
+	fakeCommands(t)
+	t.Setenv("FAKE_MOUNTPOINT", "0")
+	node := NewNode("node-1", "nqn.test", "ext4")
+	target := t.TempDir()
+	response, err := node.NodeGetVolumeStats(context.Background(), &csipb.NodeGetVolumeStatsRequest{VolumePath: target})
+	if err != nil || response.GetVolumeCondition().GetAbnormal() {
+		t.Fatalf("healthy stats = %#v, %v", response, err)
+	}
+
+	t.Setenv("FAKE_MOUNT_OPTIONS", "ro,relatime")
+	response, err = node.NodeGetVolumeStats(context.Background(), &csipb.NodeGetVolumeStatsRequest{VolumePath: target})
+	if err != nil || !response.GetVolumeCondition().GetAbnormal() ||
+		!strings.Contains(response.GetVolumeCondition().GetMessage(), "read-only") {
+		t.Fatalf("read-only stats = %#v, %v", response, err)
+	}
+	t.Setenv("FAKE_MOUNT_OPTIONS", "rw,relatime")
+	t.Setenv("FAKE_MOUNT_SOURCE", "/dev/definitely-missing")
+	response, err = node.NodeGetVolumeStats(context.Background(), &csipb.NodeGetVolumeStatsRequest{VolumePath: target})
+	if err != nil || !response.GetVolumeCondition().GetAbnormal() ||
+		!strings.Contains(response.GetVolumeCondition().GetMessage(), "backing device") {
+		t.Fatalf("missing device stats = %#v, %v", response, err)
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	response, err = node.NodeGetVolumeStats(context.Background(), &csipb.NodeGetVolumeStatsRequest{VolumePath: missing})
+	if err != nil || !response.GetVolumeCondition().GetAbnormal() {
+		t.Fatalf("missing stats = %#v, %v", response, err)
+	}
+}
+
+func TestNodeConnectionStateSurvivesRestart(t *testing.T) {
+	fakeCommands(t)
+	previous := iscsiInitiatorPath
+	iscsiInitiatorPath = filepath.Join(t.TempDir(), "initiatorname.iscsi")
+	t.Cleanup(func() { iscsiInitiatorPath = previous })
+
+	statePath := filepath.Join(t.TempDir(), "connections.json")
+	node := NewNode("node-1", "iqn.test", "ext4")
+	if err := node.SetStateFile(statePath); err != nil {
+		t.Fatalf("SetStateFile: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	request := &csipb.NodePublishVolumeRequest{
+		VolumeId: "vol-iscsi", TargetPath: target,
+		PublishContext: map[string]string{
+			"protocol": "iscsi", "target": "iqn.target", "portal": "127.0.0.1:3260",
+			"lun": "0", "username": "user", "credential": "secret",
+		},
+		VolumeCapability: &csipb.VolumeCapability{
+			AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		},
+	}
+	if _, err := node.NodePublishVolume(context.Background(), request); err != nil {
+		t.Fatalf("NodePublishVolume: %v", err)
+	}
+
+	restarted := NewNode("node-1", "iqn.test", "ext4")
+	if err := restarted.SetStateFile(statePath); err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	restarted.mu.Lock()
+	connection, found := restarted.connections["vol-iscsi"]
+	restarted.mu.Unlock()
+	if !found || connection.target != "iqn.target" || connection.portal != "127.0.0.1:3260" {
+		t.Fatalf("reloaded connection = %#v, found %v", connection, found)
+	}
+	if _, err := restarted.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{
+		VolumeId: "vol-iscsi", TargetPath: target,
+	}); err != nil {
+		t.Fatalf("NodeUnpublishVolume after restart: %v", err)
+	}
+	data, err := os.ReadFile(statePath) //nolint:gosec // test-owned temporary state file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "vol-iscsi") {
+		t.Fatalf("connection state was not removed: %s", data)
 	}
 }
