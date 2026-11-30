@@ -20,7 +20,7 @@ func (manager *Manager) runUnexport(ctx context.Context, request Request, reques
 	if !found {
 		return Result{}, guardError("NOT_FOUND", state.ErrNotFound)
 	}
-	if volume.State == "drift" {
+	if volume.State == "drift" && !state.RecoverableTargetDrift(volume.DriftReasons) {
 		return Result{}, guardError("VOLUME_IN_DRIFT", ErrVolumeInDrift)
 	}
 	export, exportErr := manager.lookupExport(ctx, request.Owner, request.VolumeID)
@@ -74,6 +74,7 @@ func (manager *Manager) runUnexport(ctx context.Context, request Request, reques
 		}
 	}
 	volume.State = "available"
+	volume.DriftReasons = nil
 	var exportPointer *state.Export
 	if exportErr == nil {
 		export.State = "unexported"

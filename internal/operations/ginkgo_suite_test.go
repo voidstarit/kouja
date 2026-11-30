@@ -64,6 +64,9 @@ var _ = Describe("unit tests", func() {
 	It("TestResizeAndDeleteGuards", func() {
 		bddTestResizeAndDeleteGuards(GinkgoTB())
 	})
+	It("TestDeleteAndUnexportSurviveRecoverableTargetDrift", func() {
+		bddTestDeleteAndUnexportSurviveRecoverableTargetDrift(GinkgoTB())
+	})
 	It("TestOperationErrorAndDefaults", func() {
 		bddTestOperationErrorAndDefaults(GinkgoTB())
 	})

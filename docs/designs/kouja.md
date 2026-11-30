@@ -759,7 +759,7 @@ The agent fails closed if SQLite is missing or corrupt, if the host identity fil
 11. Activate every managed LV with `lvchange --activate y`, run `udevadm settle`, and wait for `/dev/<vg>/<lv>` or `/dev/mapper/<vg>-<lv>`.
 12. Observe every volume and export. If the boot ID changed and LIO persistence is disabled, configfs is empty; recreate every export recorded as `exported` from SQLite. If the boot ID is unchanged and an export is missing, mark it `drift`; do not recreate it. Reinstall NVMe TLS PSKs into the `.nvme` keyring and verify `tlshd` before serving. Restore exports with a worker pool of 8 and a 30-second per-volume timeout; continue on a failed volume and mark it `drift`.
 13. Re-run every non-terminal operation under its per-volume lock, using the normal path and the remaining attempt and deadline budget. A `running` row from a previous process is resumed from `intent_json` before the normal request path accepts mutations; the request path waits on it and returns the existing result rather than inserting a new row. Read `/var/lib/kouja/emergency.log` and mark affected volumes `drift`.
-14. Write observations and drift reasons. `/readyz` becomes true, even if some volumes are in `drift`; the drift metric and `GetVolume` expose the degraded state.
+14. Write observations and drift reasons. `/readyz` becomes true when startup reconciliation completes and at least one live target exists for the recorded exports. A host with drift volumes can still be ready while other targets serve; a host with expected exports but no live target is not ready. The drift metric and `GetVolume` expose the degraded state.
 
 A periodic reconciliation runs every 60 seconds. It updates observations, detects drift, and never repairs it. The 60-second interval is configurable.
 
@@ -787,7 +787,7 @@ Prometheus metrics are exposed at `/metrics` on the control listener and require
 
 Labels stay aggregate. Per-volume detail is available through `GetVolume` and `ListVolumes`. The audit table stores one row per mutation, credential retrieval, and grant change. Audit rows are pruned after 90 days by default; the retention is configurable. The audit log is mirrored to structured logs for external shipping.
 
-`/healthz` returns process liveness without dependency checks. `/readyz` returns 200 only after startup reconciliation and returns 503 with `Retry-After` before that. The listener starts before reconciliation, so the 503 path is reachable; mutations return `Unavailable` until readiness. A degraded host with `drift` volumes is ready but reports the drift metric.
+`/healthz` returns process liveness without dependency checks. `/readyz` returns 200 only after startup reconciliation and returns 503 with `Retry-After` before that. It also returns 503 when SQLite expects exported volumes but the host observes no live target. The listener starts before reconciliation, so the 503 path is reachable; mutations return `Unavailable` until readiness. A degraded host with `drift` volumes remains ready while at least one live target serves, and reports the drift metric and JSON counts.
 
 ### Configuration
 

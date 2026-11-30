@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -103,6 +102,7 @@ func run() error {
 	classMap := agent.NewClassMap(cfg.Storage.Classes, *configPath)
 	vgManager := agent.NewVGManager(store, lvmBackend, classMap)
 	metrics := observability.New()
+	health := agent.NewHealthMonitor(metrics)
 	otelReporter, err := observability.NewOTel(context.Background(), observability.OTelOptions{
 		Enabled:        cfg.Observability.OTel.Enabled,
 		ServiceName:    cfg.Observability.OTel.ServiceName,
@@ -148,7 +148,6 @@ func run() error {
 		Metrics:      metrics,
 	})
 
-	var ready atomic.Bool
 	admission := agent.NewAdmission(
 		cfg.Admission.MaxConcurrentOperations,
 		cfg.Admission.PerCallerOperations,
@@ -164,7 +163,7 @@ func run() error {
 		NVMeEnabled:    cfg.Targets.NVMeTCP.Enabled,
 		NVMePrefix:     cfg.Targets.NVMeTCP.NQNPrefix,
 		NVMePortals:    cfg.Targets.NVMeTCP.Portals,
-		Ready:          ready.Load,
+		Ready:          health.Ready,
 		Admission:      admission,
 		Capabilities:   []string{"certificates", "storage_classes"},
 		StorageClasses: cfg.Storage.Classes,
@@ -189,11 +188,14 @@ func run() error {
 	}
 	adminOptions = append(adminOptions, agent.WithCertificateService(pkiService, pkiService, pkiService, pkiService))
 	adminService := agent.NewAdminService(store, lvmBackend, adminOptions...)
-	serverOptions := []agent.ServerOption{agent.WithReadiness(ready.Load), agent.WithMetrics(metrics), agent.WithOTelMetrics(otelReporter), agent.WithRevocationChecker(pkiService)}
+	serverOptions := []agent.ServerOption{agent.WithReadiness(health.StartupComplete), agent.WithHealthStatus(health.Snapshot), agent.WithMetrics(metrics), agent.WithOTelMetrics(otelReporter), agent.WithRevocationChecker(pkiService)}
 	server, err := agent.NewServer(cfg, volumeService, adminService, serverOptions...)
 	if err != nil {
 		return err
 	}
+	health.SetObserver(func(snapshot agent.HealthSnapshot) {
+		server.SetReady(snapshot.Ready)
+	})
 	var metricsServer *observability.HTTPServer
 	var metricsDone chan struct{}
 	if cfg.Observability.Metrics.Enabled {
@@ -228,7 +230,7 @@ func run() error {
 		VGClass: vgClassManager,
 		Issuer:  pkiService, Registry: pkiService, ExternalRevoker: pkiService,
 		Files: pkiService, CAStatus: pkiService,
-		Ready: ready.Load, HostUUID: hostUUID, AgentVersion: agentVersion,
+		Ready: health.Ready, HostUUID: hostUUID, AgentVersion: agentVersion,
 		APIVersion: apiVersion, StartedAt: time.Now(), Logger: logger, Metrics: metrics,
 		TargetMetrics: iscsi, DisableTarget: manager, EnableTarget: manager,
 		VGClassGate: vgClassGate,
@@ -259,7 +261,7 @@ func run() error {
 		}
 	}
 	shutdown := func() {
-		ready.Store(false)
+		health.SetStartupReady(false)
 		server.SetReady(false)
 		shutdownAdmin()
 		shutdownMetrics()
@@ -282,7 +284,9 @@ func run() error {
 		return err
 	}
 	reconciler := agent.NewReconciler(store, lvmBackend, exporters,
-		time.Duration(cfg.State.ReconcileIntervalSeconds)*time.Second)
+		time.Duration(cfg.State.ReconcileIntervalSeconds)*time.Second,
+		agent.WithReconcilerCredentials(credentials),
+		agent.WithReconcilerHealth(health))
 
 	logger.Info("agent listening", "address", cfg.Listen.Address, "host_uuid", hostUUID)
 	serveErr := make(chan error, 1)
@@ -306,7 +310,6 @@ func run() error {
 	}
 	if err := agent.RestoreExports(ctx, agent.RestoreOptions{
 		Store: store, LVM: lvmBackend, Credentials: credentials, Exporters: exporters,
-		BootChanged: bootState.Changed,
 	}); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			abort()
@@ -334,8 +337,7 @@ func run() error {
 	default:
 	}
 
-	ready.Store(true)
-	server.SetReady(true)
+	health.SetStartupReady(true)
 	reconcileDone := make(chan struct{})
 	go func() {
 		defer close(reconcileDone)
@@ -357,7 +359,7 @@ func run() error {
 
 	select {
 	case <-ctx.Done():
-		ready.Store(false)
+		health.SetStartupReady(false)
 		server.SetReady(false)
 		shutdownAdmin()
 		shutdownMetrics()
@@ -366,7 +368,7 @@ func run() error {
 		<-certDone
 		return nil
 	case err := <-serveErr:
-		ready.Store(false)
+		health.SetStartupReady(false)
 		server.SetReady(false)
 		stop()
 		shutdownAdmin()

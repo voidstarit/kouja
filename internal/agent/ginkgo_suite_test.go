@@ -96,8 +96,8 @@ var _ = Describe("unit tests", func() {
 	It("TestRestoreExportsAfterBootChange", func() {
 		bddTestRestoreExportsAfterBootChange(GinkgoTB())
 	})
-	It("TestRestoreExportsSkipsUnchangedBoot", func() {
-		bddTestRestoreExportsSkipsUnchangedBoot(GinkgoTB())
+	It("TestRestoreExportsRunsOnEveryStartup", func() {
+		bddTestRestoreExportsRunsOnEveryStartup(GinkgoTB())
 	})
 	It("TestRestoreExportsFailureMarksDrift", func() {
 		bddTestRestoreExportsFailureMarksDrift(GinkgoTB())

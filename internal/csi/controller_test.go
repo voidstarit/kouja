@@ -354,7 +354,7 @@ func bddTestControllerExpandStatusCapabilitiesAndIdentity(t testing.TB) {
 		t.Fatalf("list = %#v, %v", list, err)
 	}
 	statusResponse, err := controller.ControllerGetVolume(context.Background(), &csipb.ControllerGetVolumeRequest{VolumeId: "v1:host-1:resource-1"})
-	if err != nil || statusResponse.GetVolume().GetCapacityBytes() != 2<<20 {
+	if err != nil || statusResponse.GetVolume().GetCapacityBytes() != 2<<20 || statusResponse.GetStatus().GetVolumeCondition().GetAbnormal() {
 		t.Fatalf("status = %#v, %v", statusResponse, err)
 	}
 	capabilities, _ := controller.ControllerGetCapabilities(context.Background(), &csipb.ControllerGetCapabilitiesRequest{})
@@ -552,8 +552,9 @@ func bddTestControllerErrorPaths(t testing.TB) {
 	}
 	volume.capacityErr = nil
 	volume.volumes = []*koujav1.Volume{{VolumeId: "vol-1", ResourceUuid: "resource-1", State: koujav1.VolumeState_VOLUME_STATE_DRIFT}}
-	if _, err := controller.ControllerGetVolume(ctx, &csipb.ControllerGetVolumeRequest{VolumeId: "v1:host-1:resource-1"}); err != nil {
-		t.Fatalf("drift volume: %v", err)
+	driftStatus, err := controller.ControllerGetVolume(ctx, &csipb.ControllerGetVolumeRequest{VolumeId: "v1:host-1:resource-1"})
+	if err != nil || !driftStatus.GetStatus().GetVolumeCondition().GetAbnormal() {
+		t.Fatalf("drift volume = %#v, %v", driftStatus, err)
 	}
 	if _, err := controller.ControllerGetVolume(ctx, &csipb.ControllerGetVolumeRequest{VolumeId: "v1:host-1:missing"}); err == nil {
 		t.Fatal("missing volume did not fail")
