@@ -236,8 +236,8 @@ func bddTestRestoreExportsAfterBootChange(t testing.TB) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	if err := RestoreExports(context.Background(), RestoreOptions{
 		Store: store, LVM: backend, Credentials: &fakeCredentialManager{},
-		Exporters: map[string]target.Exporter{"iscsi": exporter}, BootChanged: true,
-		Now: func() time.Time { return now },
+		Exporters: map[string]target.Exporter{"iscsi": exporter},
+		Now:       func() time.Time { return now },
 	}); err != nil {
 		t.Fatalf("RestoreExports: %v", err)
 	}
@@ -253,7 +253,7 @@ func bddTestRestoreExportsAfterBootChange(t testing.TB) {
 	}
 }
 
-func bddTestRestoreExportsSkipsUnchangedBoot(t testing.TB) {
+func bddTestRestoreExportsRunsOnEveryStartup(t testing.TB) {
 	store, owner := newRestoreStore(t)
 	backend := &startupLVM{
 		fakeLVM: &fakeLVM{},
@@ -264,11 +264,11 @@ func bddTestRestoreExportsSkipsUnchangedBoot(t testing.TB) {
 	exporter := &startupExporter{}
 	if err := RestoreExports(context.Background(), RestoreOptions{
 		Store: store, LVM: backend, Credentials: &fakeCredentialManager{},
-		Exporters: map[string]target.Exporter{"iscsi": exporter}, BootChanged: false,
+		Exporters: map[string]target.Exporter{"iscsi": exporter},
 	}); err != nil {
 		t.Fatalf("RestoreExports: %v", err)
 	}
-	if len(exporter.restored) != 0 {
+	if len(exporter.restored) != 1 {
 		t.Fatalf("restored = %#v", exporter.restored)
 	}
 	volume, err := fetchStoredVolume(t, store, owner, "vol1")
@@ -291,7 +291,7 @@ func bddTestRestoreExportsFailureMarksDrift(t testing.TB) {
 	exporter := &startupExporter{restoreErr: errors.New("target restore failed")}
 	if err := RestoreExports(context.Background(), RestoreOptions{
 		Store: store, LVM: backend, Credentials: &fakeCredentialManager{},
-		Exporters: map[string]target.Exporter{"iscsi": exporter}, BootChanged: true,
+		Exporters: map[string]target.Exporter{"iscsi": exporter},
 	}); err != nil {
 		t.Fatalf("RestoreExports: %v", err)
 	}
@@ -310,7 +310,7 @@ func bddTestRestoreExportsMarksAbsentLVDrift(t testing.TB) {
 	exporter := &startupExporter{}
 	if err := RestoreExports(context.Background(), RestoreOptions{
 		Store: store, LVM: backend, Credentials: &fakeCredentialManager{},
-		Exporters: map[string]target.Exporter{"iscsi": exporter}, BootChanged: true,
+		Exporters: map[string]target.Exporter{"iscsi": exporter},
 	}); err != nil {
 		t.Fatalf("RestoreExports: %v", err)
 	}

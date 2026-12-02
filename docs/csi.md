@@ -105,6 +105,45 @@ iSCSI session and grows ext4 with `resize2fs` or XFS with `xfs_growfs`. The
 manifest includes the external-resizer sidecar. Shrinking is not supported.
 Set `allowVolumeExpansion: true` on the StorageClass.
 
+## Volume health
+
+`ControllerGetVolume` reports a CSI `VolumeCondition` with `Abnormal: true`
+when the agent reports drift, including a missing target or ACL.
+
+`NodeGetVolumeStats` reports `Abnormal: true` when the volume path is not
+accessible, the mounted filesystem is read-only (the usual symptom of an
+aborted ext4 journal after the target disappeared), or filesystem statistics
+cannot be read. A healthy volume reports `Abnormal: false` and the normal usage
+values.
+
+Deploy the SIG Storage external-health-monitor controller and node sidecars to
+turn those conditions into Kubernetes events. Kubernetes does not evict a pod
+just because its CSI volume is abnormal, so alert on the events and use an
+operator or policy controller when eviction is required. See the
+[recovery runbook](recovery.md).
+
+## Plugin restarts
+
+The agent recreates recorded exports and ACLs on every start. The CSI node
+plugin also persists its connection map at
+`/var/lib/kubelet/plugins/kouja.csi.voidstarit.com/connections.json` (override
+with `--state-file`). The file is mode `0600` and lets `NodeUnpublishVolume`
+log out and delete the iSCSI node entry after a plugin restart, even though the
+in-memory map was lost.
+
+`UnexportVolume` and `DeleteVolume` are idempotent when the target is already
+absent, and are allowed when the only drift reasons are `target_absent`,
+`acl_absent`, or an NVMe `namespace_absent` that follows a missing target.
+Those are recoverable from SQLite. Other drift reasons still return
+`VOLUME_IN_DRIFT`.
+
+## Never force-delete
+
+`force=true` on unpublish, delete, or the admin delete/wipe actions bypasses
+the live-session guard. It can tear down a session with mounted or dirty data.
+Use it only after confirming the node is gone and data loss is acceptable; it
+is not a repair path for drift. See the [recovery runbook](recovery.md).
+
 ## StorageClass
 
 ```yaml
@@ -220,7 +259,12 @@ RBAC, controller Deployment, and node DaemonSet. It expects:
   NVMe this is an NQN;
 * `/var/lib/kubelet` mounted with `mountPropagation: Bidirectional` in the
   node plugin. Without this, the node pod's mounts do not propagate to the
-  kubelet and the pod can write to the node's root filesystem.
+  kubelet and the pod can write to the node's root filesystem. The same mount
+  holds the node plugin's `connections.json` state file, so unpublish can
+  reconstruct the iSCSI node entry after a plugin restart.
+* optionally, the SIG Storage `csi-external-health-monitor-controller` and
+  `csi-external-health-monitor-node` sidecars. The agent and node plugin
+  already return the CSI volume conditions they consume.
 
 The node DaemonSet mounts the host's `/run` and `/etc/iscsi` when the host
 already runs `iscsid`, so that the CSI pod uses the host initiator daemon. If

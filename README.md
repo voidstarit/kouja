@@ -43,7 +43,7 @@ serialized per volume and per volume group.
 | Control API | gRPC and generated HTTP/JSON on one mTLS listener. |
 | State | SQLite with WAL, foreign keys, full synchronous writes, and backups. |
 | Credentials | AES-256-GCM encrypted at rest; per-attachment rotation; node grants. |
-| Recovery | Startup and periodic reconciliation, drift reporting, and admin actions. |
+| Recovery | Startup restore of recorded exports, automatic target/ACL repair, drift reporting, and admin actions. |
 | Kubernetes | CSI controller and node plugin for provisioning, attach/detach, mount, expansion, and cleanup. |
 | Observability | `/healthz`, `/readyz`, mTLS and optional plaintext metrics listeners, OpenTelemetry per-LV metrics, structured logs, and audit rows. |
 | Local admin UI | Optional loopback-only configuration and status page; no authentication, disabled by default. |
@@ -677,18 +677,30 @@ runs unit tests, the coverage gate, formatting, `go vet`, and `golangci-lint`.
   `state.backup_target` to an off-host directory. Backups include the database,
   key, host ID, and a `restore.json` manifest. The worker does not run inside
   `kouja-agent`.
-- **Health:** `/healthz` is liveness; `/readyz` reflects reconciliation
-  readiness; `/metrics` exposes Prometheus metrics.
+- **Health:** `/healthz` is liveness. `/readyz` returns JSON with readiness,
+  volume, export, target, and drift counts; it is not ready while startup
+  reconciliation runs and when SQLite expects exports but the host observes no
+  live targets. `/metrics` exposes `kouja_ready`, `kouja_volumes`,
+  `kouja_exports`, `kouja_targets`, and `kouja_drift_volumes`.
 - **Drift:** if an LV, target, ACL, namespace, size, or initiator disagrees with
-  the database, the volume enters `drift`. Resolve it through the admin API
-  (`RETRY`, `RECREATE_EXPORT`, or an explicit mark action) rather than editing
-  configfs by hand.
-- **Restart:** the agent restores SQLite intent, reactivates LVs, reinstalls
-  NVMe PSKs, and reconciles exports. The host UUID is stable across reboots.
+  the database, the volume enters `drift`. A missing target or ACL is repaired
+  automatically from SQLite. Other drift reasons require an administrator
+  (`RETRY`, `RECREATE_EXPORT`, or an explicit mark action); never edit configfs
+  by hand.
+- **Restart:** the agent always restores SQLite intent, reactivates LVs,
+  reinstalls NVMe PSKs, and recreates recorded exports and ACLs. The host UUID
+  is stable across reboots. The CSI node plugin persists its connection map so
+  unpublish survives a plugin restart.
+- **Never force-delete:** `force=true` bypasses the live-session guard and can
+  destroy data on an active mount. Use it only after confirming the node is
+  gone and data loss is acceptable; it is not a drift repair path.
 - **Node failure:** `nodeFailurePolicy: wait` preserves an unreachable node's
   export. `force` allows the controller to force-unexport after Kubernetes has
   marked the node NotReady or out-of-service; Kubernetes must still release the
   old pod and VolumeAttachment.
+
+See [docs/recovery.md](docs/recovery.md) for the operator runbook, readiness
+alerting, credential-safe repair, and CSI volume health guidance.
 
 The agent runs as root because LVM and configfs require it. Put the control API
 on a management network and the iSCSI/NVMe portals on a storage network. CHAP

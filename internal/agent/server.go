@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -33,24 +34,35 @@ type RevocationChecker interface {
 }
 
 type Server struct {
-	grpc        *grpc.Server
-	http        *http.Server
-	listener    net.Listener
-	tlsConfig   *tls.Config
-	ready       func() bool
-	health      *health.Server
-	metrics     *observability.Metrics
-	otel        *observability.OTel
-	revocations RevocationChecker
+	grpc         *grpc.Server
+	http         *http.Server
+	listener     net.Listener
+	tlsConfig    *tls.Config
+	ready        func() bool
+	health       *health.Server
+	healthStatus func() HealthSnapshot
+	metrics      *observability.Metrics
+	otel         *observability.OTel
+	revocations  RevocationChecker
 }
 
 type ServerOption func(*Server)
 
-// WithReadiness wires the readiness predicate into /readyz.
+// WithReadiness wires the readiness predicate into /readyz and the mutation
+// gates.
 func WithReadiness(ready func() bool) ServerOption {
 	return func(server *Server) {
 		if ready != nil {
 			server.ready = ready
+		}
+	}
+}
+
+// WithHealthStatus supplies the detailed JSON body for /readyz.
+func WithHealthStatus(status func() HealthSnapshot) ServerOption {
+	return func(server *Server) {
+		if status != nil {
+			server.healthStatus = status
 		}
 	}
 }
@@ -135,6 +147,18 @@ func NewServer(cfg *config.Config, volumeService koujav1.VolumeServiceServer, ad
 			return
 		}
 		if request.URL.Path == "/readyz" {
+			if server.healthStatus != nil {
+				snapshot := server.healthStatus()
+				response.Header().Set("Content-Type", "application/json")
+				if !snapshot.Ready {
+					response.Header().Set("Retry-After", "5")
+					response.WriteHeader(http.StatusServiceUnavailable)
+				} else {
+					response.WriteHeader(http.StatusOK)
+				}
+				_ = json.NewEncoder(response).Encode(snapshot)
+				return
+			}
 			if !server.ready() {
 				response.Header().Set("Retry-After", "5")
 				response.WriteHeader(http.StatusServiceUnavailable)

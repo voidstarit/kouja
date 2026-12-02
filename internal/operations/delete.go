@@ -21,7 +21,7 @@ func (manager *Manager) runDelete(ctx context.Context, request Request, requestH
 	if !found {
 		return Result{}, nil
 	}
-	if volume.State == "drift" {
+	if volume.State == "drift" && !state.RecoverableTargetDrift(volume.DriftReasons) {
 		return Result{}, guardError("VOLUME_IN_DRIFT", ErrVolumeInDrift)
 	}
 	export, exportErr := manager.lookupExport(ctx, request.Owner, request.VolumeID)

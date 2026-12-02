@@ -27,6 +27,7 @@ func main() {
 		tlsCert      = flag.String("tls-cert", "/etc/kouja/tls/tls.crt", "node client certificate")
 		tlsKey       = flag.String("tls-key", "/etc/kouja/tls/tls.key", "node client private key")
 		tlsCA        = flag.String("tls-ca", "/etc/kouja/tls/ca.crt", "agent CA bundle")
+		stateFile    = flag.String("state-file", "/var/lib/kubelet/plugins/kouja.csi.voidstarit.com/connections.json", "persisted CSI connection state")
 	)
 	flag.Parse()
 	if *nodeID == "" {
@@ -46,6 +47,9 @@ func main() {
 		log.Fatalf("listen %s: %v", socket, err)
 	}
 	node := csi.NewNode(*nodeID, *initiator, *fsType)
+	if err := node.SetStateFile(*stateFile); err != nil {
+		log.Printf("CSI connection state unavailable: %v", err)
+	}
 	if *agentAddress != "" {
 		tlsConfig, tlsErr := csi.LoadTLSConfig(*tlsCert, *tlsKey, *tlsCA)
 		if tlsErr != nil {

@@ -74,3 +74,20 @@ receivers:
 
 To scrape the mTLS listener instead, use `scheme: https`, port `9443`, and a
 client certificate trusted by the agent's client CA.
+
+## Agent readiness and drift gauges
+
+The legacy metrics registry also exposes the reconciliation summary:
+
+| Metric | Meaning |
+| --- | --- |
+| `kouja_ready` | `1` when startup reconciliation is complete and either no exports are expected or at least one live target exists for exported volumes |
+| `kouja_volumes` | Managed volumes seen by the last reconciliation |
+| `kouja_exports` | Exports recorded as `exported` |
+| `kouja_targets` | Exports whose target is observed present |
+| `kouja_drift_volumes` | Volumes in `drift` after reconciliation |
+
+`GET /readyz` returns the same counts as JSON plus `startup_complete`,
+`degraded`, and a human-readable `reason`. Alert on
+`kouja_drift_volumes > 0`, `kouja_ready == 0`, and
+`kouja_exports > kouja_targets`.
