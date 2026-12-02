@@ -703,6 +703,42 @@ func ensureFilesystem(ctx context.Context, device, fsType string) error {
 
 var attachedDisk = regexp.MustCompile(`Attached scsi disk\s+(\S+)`)
 
+// iscsiAttachedDevice returns the SCSI disk that the session output associates
+// with target. `iscsiadm -m session -P 3` lists every target on the host, so
+// the search must stay inside the requested target's section: taking the first
+// attached disk globally returns another volume's block device when several
+// volumes are logged in on the same node.
+func iscsiAttachedDevice(output, target, lun string) string {
+	inTarget := false
+	targetLUN := ""
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "Target: ") {
+			fields := strings.Fields(line)
+			inTarget = len(fields) >= 2 && fields[1] == target
+			targetLUN = ""
+			continue
+		}
+		if !inTarget {
+			continue
+		}
+		if index := strings.Index(line, "Lun: "); index >= 0 {
+			if fields := strings.Fields(line[index+len("Lun: "):]); len(fields) > 0 {
+				targetLUN = fields[0]
+			}
+			continue
+		}
+		matches := attachedDisk.FindStringSubmatch(line)
+		if len(matches) != 2 {
+			continue
+		}
+		if lun == "" || targetLUN == "" || targetLUN == lun {
+			return matches[1]
+		}
+	}
+	return ""
+}
+
 // ensureDeviceNode makes new block devices visible inside kind's /dev tmpfs.
 // On a normal host the node already exists and this is a no-op.
 func ensureDeviceNode(name string) error {
@@ -732,11 +768,15 @@ func waitForISCSIDevice(ctx context.Context, portal, target, lun string) (string
 		if _, err := os.Stat(byPath); err == nil {
 			return byPath, nil
 		}
-		output, _ := commandOutput(ctx, "iscsiadm", "-m", "session", "-P", "3")
-		if matches := attachedDisk.FindStringSubmatch(output); len(matches) == 2 {
-			device := "/dev/" + matches[1]
-			if err := ensureDeviceNode(matches[1]); err == nil {
-				return device, nil
+		// The by-path symlink can lag the login until udev processes the new
+		// SCSI device. Fall back to the session output, but only to a disk
+		// listed under this target; anything else may belong to another
+		// volume that is logged in on the same node.
+		if output, err := commandOutput(ctx, "iscsiadm", "-m", "session", "-P", "3"); err == nil {
+			if name := iscsiAttachedDevice(output, target, lun); name != "" {
+				if err := ensureDeviceNode(name); err == nil {
+					return "/dev/" + name, nil
+				}
 			}
 		}
 		select {

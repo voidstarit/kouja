@@ -34,7 +34,8 @@ esac
 `,
 		"iscsiadm": `#!/bin/sh
 if [ "$1" = "-m" ] && [ "$2" = "session" ] && [ "$3" = "-P" ]; then
-  echo "Attached scsi disk null"
+  printf 'Target: iqn.other (non-flash)\n\tscsi1 Channel 00 Id 0 Lun: 0\n\t\tAttached scsi disk kouja-decoy\t\tState: running\n'
+  printf 'Target: iqn.target (non-flash)\n\tscsi2 Channel 00 Id 0 Lun: 0\n\t\tAttached scsi disk null\t\tState: running\n'
 fi
 exit 0
 `,
@@ -258,6 +259,45 @@ func bddTestNodeSetAgentAndNoop(t testing.TB) {
 	}
 	if _, _, err := node.mountedDevice(context.Background(), "vol", "/not-mounted"); err == nil {
 		t.Fatal("unmounted device lookup did not fail")
+	}
+}
+
+func TestISCSIAttachedDeviceStaysInTargetSection(t *testing.T) {
+	output := `Target: iqn.other (non-flash)
+	Host Number: 1	State: running
+	scsi1 Channel 00 Id 0 Lun: 0
+		Attached scsi disk sda		State: running
+Target: iqn.target (non-flash)
+	Host Number: 2	State: running
+	scsi2 Channel 00 Id 0 Lun: 0
+		Attached scsi disk sdb		State: running`
+
+	if got := iscsiAttachedDevice(output, "iqn.target", "0"); got != "sdb" {
+		t.Fatalf("target device = %q, want sdb", got)
+	}
+	if got := iscsiAttachedDevice(output, "iqn.target", "1"); got != "" {
+		t.Fatalf("LUN mismatch returned %q, want empty", got)
+	}
+	if got := iscsiAttachedDevice(output, "iqn.missing", "0"); got != "" {
+		t.Fatalf("unknown target returned %q, want empty", got)
+	}
+}
+
+// A single target can export several LUNs, so honouring the requested one
+// matters even when the target matches: EqualLogic-style sessions list the
+// cache and data volumes side by side under one target.
+func TestISCSIAttachedDeviceSelectsRequestedLUN(t *testing.T) {
+	output := `Target: iqn.multi (non-flash)
+	Host Number: 3	State: running
+	scsi3 Channel 00 Id 0 Lun: 0
+		Attached scsi disk sdb		State: running
+	scsi4 Channel 00 Id 0 Lun: 1
+		Attached scsi disk sdc		State: running`
+
+	for lun, want := range map[string]string{"0": "sdb", "1": "sdc"} {
+		if got := iscsiAttachedDevice(output, "iqn.multi", lun); got != want {
+			t.Fatalf("lun %s device = %q, want %s", lun, got, want)
+		}
 	}
 }
 
