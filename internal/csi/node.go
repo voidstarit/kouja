@@ -284,6 +284,118 @@ func (node *Node) NodeUnpublishVolume(ctx context.Context, request *csipb.NodeUn
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
+// ReconcileConnections re-logs in iSCSI sessions that this plugin previously
+// established but that open-iscsi will not restore by itself. Sessions whose
+// node.startup is automatic are left to iscsid; sessions whose startup is
+// manual otherwise stay down after a storage outage even though the volume is
+// still mounted, because kubelet only calls NodePublishVolume for new
+// attachments and the plugin only logs in from that path.
+//
+// The stored node record already holds the CHAP credentials, so reconnecting
+// does not need the agent credential grant. The connection state file is
+// written by NodePublishVolume, so a plugin restart can recover the targets
+// without a fresh NodeStageVolume/NodePublishVolume call.
+func (node *Node) ReconcileConnections(ctx context.Context) {
+	type recorded struct {
+		volumeID string
+		attached connection
+	}
+	node.mu.Lock()
+	connections := make([]recorded, 0, len(node.connections))
+	for volumeID, attached := range node.connections {
+		if attached.protocol == "iscsi" {
+			connections = append(connections, recorded{volumeID: volumeID, attached: attached})
+		}
+	}
+	node.mu.Unlock()
+	if len(connections) == 0 {
+		return
+	}
+
+	slog.Info("reconciling CSI iSCSI connections", "volumes", len(connections))
+	var group sync.WaitGroup
+	limit := make(chan struct{}, 4)
+	for _, item := range connections {
+		group.Add(1)
+		go func(item recorded) {
+			defer group.Done()
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			node.reconcileISCSI(ctx, item.volumeID, item.attached)
+		}(item)
+	}
+	group.Wait()
+}
+
+func (node *Node) reconcileISCSI(ctx context.Context, volumeID string, attached connection) {
+	if !node.connectionCurrent(volumeID, attached) {
+		return
+	}
+	if iscsiSessionPresent(ctx, attached.target) {
+		return
+	}
+	manual, err := iscsiStartupManual(ctx, attached.target, attached.portal)
+	if err != nil {
+		slog.Warn("CSI iSCSI startup state unavailable", "volume_id", volumeID,
+			"target", attached.target, "portal", attached.portal, "error", err)
+		return
+	}
+	if !manual {
+		return
+	}
+	if !node.connectionCurrent(volumeID, attached) {
+		return
+	}
+	slog.Info("reconnecting manual iSCSI session", "volume_id", volumeID,
+		"target", attached.target, "portal", attached.portal)
+	if err := run(ctx, "iscsiadm", "-m", "node", "-T", attached.target, "-p", attached.portal, "--login"); err != nil {
+		// A concurrent login (or a retry after a partial success) can report an
+		// error even though the session is now up.
+		if !iscsiSessionPresent(ctx, attached.target) {
+			slog.Warn("CSI iSCSI reconnect failed", "volume_id", volumeID,
+				"target", attached.target, "portal", attached.portal, "error", err)
+			return
+		}
+	}
+	device, err := waitForISCSIDevice(ctx, attached.portal, attached.target, attached.lun)
+	if err != nil {
+		slog.Warn("CSI iSCSI device did not return after reconnect", "volume_id", volumeID,
+			"target", attached.target, "portal", attached.portal, "error", err)
+		return
+	}
+
+	node.mu.Lock()
+	current, found := node.connections[volumeID]
+	if found && current.protocol == attached.protocol &&
+		current.target == attached.target && current.portal == attached.portal {
+		current.device = device
+		node.connections[volumeID] = current
+		if err := node.persistConnectionsLocked(); err != nil {
+			slog.Warn("failed to persist CSI connection state after reconnect",
+				"volume_id", volumeID, "error", err)
+		}
+	} else {
+		found = false
+	}
+	node.mu.Unlock()
+	if !found {
+		// Unpublish removed the volume while the login was in flight. Do not
+		// leave a session behind for a volume that is no longer attached.
+		_ = run(ctx, "iscsiadm", "-m", "node", "-T", attached.target, "-p", attached.portal, "--logout")
+		return
+	}
+	slog.Info("reconnected manual iSCSI session", "volume_id", volumeID,
+		"target", attached.target, "device", device)
+}
+
+func (node *Node) connectionCurrent(volumeID string, expected connection) bool {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	current, found := node.connections[volumeID]
+	return found && current.protocol == expected.protocol &&
+		current.target == expected.target && current.portal == expected.portal
+}
+
 func (node *Node) NodeExpandVolume(ctx context.Context, request *csipb.NodeExpandVolumeRequest) (*csipb.NodeExpandVolumeResponse, error) {
 	if request.GetVolumeId() == "" || request.GetVolumePath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and volume_path are required")
@@ -490,6 +602,22 @@ func (node *Node) connectISCSI(ctx context.Context, request *csipb.NodePublishVo
 func iscsiSessionPresent(ctx context.Context, target string) bool {
 	output, err := commandOutput(ctx, "iscsiadm", "-m", "session")
 	return err == nil && strings.Contains(output, target)
+}
+
+// iscsiStartupManual reports whether the stored open-iscsi node record asks the
+// operator, rather than iscsid, to bring this target up. The node plugin owns
+// that login; automatic and onboot sessions are left to the initiator daemon.
+func iscsiStartupManual(ctx context.Context, target, portal string) (bool, error) {
+	output, err := commandOutput(ctx, "iscsiadm", "-m", "node", "-T", target, "-p", portal, "-o", "show")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == "node.startup = manual" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (node *Node) connectNVMe(ctx context.Context, request *csipb.NodePublishVolumeRequest) (connection, error) {

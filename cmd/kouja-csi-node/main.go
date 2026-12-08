@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/voidstarit/kouja/internal/csi"
@@ -68,6 +69,16 @@ func main() {
 		<-ctx.Done()
 		server.GracefulStop()
 	}()
+
+	// Recover volumes that stayed attached across a storage outage. A manual
+	// iSCSI session is not logged in again by iscsid, and kubelet does not
+	// re-publish a volume that it already believes is mounted, so the plugin
+	// must reconcile those sessions itself. Run it in the background so the
+	// CSI socket is available while an unreachable target times out.
+	reconcileCtx, cancelReconcile := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelReconcile()
+	go node.ReconcileConnections(reconcileCtx)
+
 	log.Printf("kouja CSI node listening on %s", socket)
 	if err := server.Serve(listener); err != nil {
 		log.Fatal(err)
