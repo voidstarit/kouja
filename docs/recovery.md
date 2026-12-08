@@ -146,6 +146,28 @@ lets `NodeUnpublishVolume` log out and delete the iSCSI node entry after the
 plugin process restarts. Unpublish and delete are also idempotent when the
 agent target is already absent.
 
+At startup the node plugin re-logs in recorded iSCSI sessions whose
+`node.startup` is `manual` and whose session is gone. This covers a volume that
+stayed mounted through a storage outage: kubelet only calls
+`NodePublishVolume` for new attachments, so the plugin, not kubelet, has to
+restore the session. Automatic/onboot sessions are left to `iscsid`. Check the
+recovery in the node plugin log:
+
+```sh
+kubectl -n kouja-csi logs ds/kouja-csi-node -c kouja-node | grep -E 'reconcil|reconnect'
+```
+
+If a manual session was not restored, confirm the node record still exists and
+is manual, and that the agent target is back:
+
+```sh
+iscsiadm -m node -T <target> -p <portal> -o show | grep node.startup
+iscsiadm -m session
+```
+
+Restarting the node plugin daemon triggers another reconciliation pass; it does
+not require deleting the pod or the PVC.
+
 The default node path is set by `--state-file`; pass an empty value only for
 ephemeral test installations.
 

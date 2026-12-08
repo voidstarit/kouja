@@ -690,7 +690,8 @@ runs unit tests, the coverage gate, formatting, `go vet`, and `golangci-lint`.
 - **Restart:** the agent always restores SQLite intent, reactivates LVs,
   reinstalls NVMe PSKs, and recreates recorded exports and ACLs. The host UUID
   is stable across reboots. The CSI node plugin persists its connection map so
-  unpublish survives a plugin restart.
+  unpublish survives a plugin restart, and on startup it re-logs in recorded
+  manual iSCSI sessions that a storage outage left down.
 - **Never force-delete:** `force=true` bypasses the live-session guard and can
   destroy data on an active mount. Use it only after confirming the node is
   gone and data loss is acceptable; it is not a drift repair path.

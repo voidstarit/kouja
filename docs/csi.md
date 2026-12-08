@@ -131,6 +131,19 @@ with `--state-file`). The file is mode `0600` and lets `NodeUnpublishVolume`
 log out and delete the iSCSI node entry after a plugin restart, even though the
 in-memory map was lost.
 
+On startup the node plugin also reconciles its recorded iSCSI connections. A
+session whose open-iscsi node record has `node.startup = manual` is logged in
+again when the session is absent, then the plugin waits for the recorded LUN's
+device and persists the refreshed device path. This is the recovery path for a
+volume that was already mounted when the storage target restarted: kubelet does
+not call `NodePublishVolume` again for an existing mount, so without this pass
+the session would stay down until the pod was recreated. Sessions with
+`automatic` or `onboot` startup are left to `iscsid`, and NVMe/TCP connections
+are not replayed because their PSK is not stored in the connection map.
+Reconciliation runs in the background so an unreachable target cannot delay the
+CSI socket, and a connection removed by a concurrent unpublish is logged out
+again rather than left behind.
+
 `UnexportVolume` and `DeleteVolume` are idempotent when the target is already
 absent, and are allowed when the only drift reasons are `target_absent`,
 `acl_absent`, or an NVMe `namespace_absent` that follows a missing target.

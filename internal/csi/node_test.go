@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,9 +34,21 @@ case "$1" in
 esac
 `,
 		"iscsiadm": `#!/bin/sh
+if [ -n "$FAKE_ISCSI_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_ISCSI_LOG"; fi
 if [ "$1" = "-m" ] && [ "$2" = "session" ] && [ "$3" = "-P" ]; then
   printf 'Target: iqn.other (non-flash)\n\tscsi1 Channel 00 Id 0 Lun: 0\n\t\tAttached scsi disk kouja-decoy\t\tState: running\n'
   printf 'Target: iqn.target (non-flash)\n\tscsi2 Channel 00 Id 0 Lun: 0\n\t\tAttached scsi disk null\t\tState: running\n'
+  exit 0
+fi
+if [ "$1" = "-m" ] && [ "$2" = "session" ]; then
+  [ -n "$FAKE_ISCSI_SESSION" ] && printf '%s\n' "$FAKE_ISCSI_SESSION"
+  exit 0
+fi
+if [ "$1" = "-m" ] && [ "$2" = "node" ]; then
+  case " $* " in
+    *" -o show "*) printf 'node.startup = %s\n' "${FAKE_ISCSI_STARTUP:-manual}"; exit 0 ;;
+    *" --login "*) exit 0 ;;
+  esac
 fi
 exit 0
 `,
@@ -379,5 +392,88 @@ func TestNodeConnectionStateSurvivesRestart(t *testing.T) {
 	}
 	if strings.Contains(string(data), "vol-iscsi") {
 		t.Fatalf("connection state was not removed: %s", data)
+	}
+}
+
+func writeConnectionState(t testing.TB, path, volumeID string, attached connection) {
+	t.Helper()
+	stored := storedConnection{
+		Protocol: attached.protocol, Target: attached.target, Portal: attached.portal,
+		LUN: attached.lun, Device: attached.device,
+	}
+	data, err := json.Marshal(map[string]storedConnection{volumeID: stored})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcileConnectionsRelogsManualISCSISession(t *testing.T) {
+	fakeCommands(t)
+	statePath := filepath.Join(t.TempDir(), "connections.json")
+	writeConnectionState(t, statePath, "vol-iscsi", connection{
+		protocol: "iscsi", target: "iqn.target", portal: "127.0.0.1:3260",
+		lun: "0", device: "/dev/old-device",
+	})
+	logPath := filepath.Join(t.TempDir(), "iscsi.log")
+	t.Setenv("FAKE_ISCSI_LOG", logPath)
+
+	node := NewNode("node-1", "iqn.test", "ext4")
+	if err := node.SetStateFile(statePath); err != nil {
+		t.Fatalf("SetStateFile: %v", err)
+	}
+	node.ReconcileConnections(context.Background())
+
+	logged, err := os.ReadFile(logPath) //nolint:gosec // test-owned temporary log
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logged), "--login") {
+		t.Fatalf("manual session was not logged in: %s", logged)
+	}
+	node.mu.Lock()
+	attached := node.connections["vol-iscsi"]
+	node.mu.Unlock()
+	if attached.device != "/dev/null" {
+		t.Fatalf("reconciled device = %q, want /dev/null", attached.device)
+	}
+	persisted, err := os.ReadFile(statePath) //nolint:gosec // test-owned temporary state file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(persisted), "/dev/null") {
+		t.Fatalf("reconciled device was not persisted: %s", persisted)
+	}
+}
+
+func TestReconcileConnectionsSkipsAutomaticAndPresentSessions(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"automatic startup": {"FAKE_ISCSI_STARTUP": "automatic"},
+		"present session":   {"FAKE_ISCSI_SESSION": "tcp: [1] 127.0.0.1:3260,1 iqn.target (non-flash)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeCommands(t)
+			statePath := filepath.Join(t.TempDir(), "connections.json")
+			writeConnectionState(t, statePath, "vol-iscsi", connection{
+				protocol: "iscsi", target: "iqn.target", portal: "127.0.0.1:3260",
+				lun: "0", device: "/dev/null",
+			})
+			logPath := filepath.Join(t.TempDir(), "iscsi.log")
+			t.Setenv("FAKE_ISCSI_LOG", logPath)
+			for key, value := range env {
+				t.Setenv(key, value)
+			}
+			node := NewNode("node-1", "iqn.test", "ext4")
+			if err := node.SetStateFile(statePath); err != nil {
+				t.Fatalf("SetStateFile: %v", err)
+			}
+			node.ReconcileConnections(context.Background())
+
+			if logged, err := os.ReadFile(logPath); err == nil && strings.Contains(string(logged), "--login") { //nolint:gosec // test-owned temporary log
+				t.Fatalf("session should not be logged in: %s", logged)
+			}
+		})
 	}
 }
