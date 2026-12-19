@@ -139,6 +139,7 @@ jobs:
     needs: release
     permissions:
       contents: read
+      id-token: write
       packages: write
     uses: ./.github/workflows/docker-image.yml
     secrets: inherit

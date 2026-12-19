@@ -120,6 +120,10 @@ Prerelease tags such as `v0.3.0-rc.1` only receive the exact and normalized
 version tags, not `major.minor` or `latest`. Images are built for
 `linux/amd64`, matching the release archive.
 
+Every pushed image digest on both registries is signed with cosign using
+GitHub Actions keyless OIDC signing (`id-token: write`). No signing key secret
+is required; the signature is stored alongside the image in each registry.
+
 GHCR packages are private by default. Make each package public from its
 settings if anonymous pulls are required; otherwise authenticate with a token
 that has `read:packages`.

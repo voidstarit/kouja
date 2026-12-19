@@ -10,7 +10,8 @@ name: Docker images
 #   <registry-base>/csi-driver     - kouja-csi-controller, kouja-csi-node
 #
 # On GitHub Container Registry the same images are published under
-# ghcr.io/<owner>/<image>.
+# ghcr.io/<owner>/<image>. Every pushed digest is signed with cosign using
+# GitHub Actions keyless OIDC signing.
 #
 # The Release workflow calls this as a reusable workflow so the images are only
 # published after the release tests, archive, and GitHub release succeed. It
@@ -43,6 +44,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
   packages: write
 
 jobs:
@@ -220,6 +222,18 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign published images
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          CUSTOM_IMAGE: ${{ steps.image.outputs.custom_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign sign --yes "${CUSTOM_IMAGE}@${DIGEST}"
+
       - name: Summarize image
         env:
           IMAGE: ${{ steps.image.outputs.name }}
@@ -230,7 +244,7 @@ jobs:
           {
             echo "### ${IMAGE_NAME} image"
             echo
-            echo "Pushed:"
+            echo "Pushed and signed with cosign:"
             echo
             echo "- \`${IMAGE}@${DIGEST}\`"
             echo "- \`${CUSTOM_IMAGE}@${DIGEST}\`"
