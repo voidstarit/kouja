@@ -205,7 +205,7 @@ jobs:
           provenance: false
           # Always rerun the runtime apk upgrade stage so new Alpine security
           # fixes are installed instead of reusing a cached layer.
-          no-cache-filter: ${{ matrix.no_cache_filter }}
+          no-cache-filters: ${{ matrix.no_cache_filter }}
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             VERSION=${{ inputs.tag }}
