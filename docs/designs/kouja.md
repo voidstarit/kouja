@@ -666,7 +666,7 @@ The driver name is `kouja.csi.voidstarit.com`. It advertises these capabilities:
 
 * Controller: `CREATE_DELETE_VOLUME`, `PUBLISH_UNPUBLISH_VOLUME`, `EXPAND_VOLUME`, `GET_CAPACITY`. `EXPAND_VOLUME` is enabled only after the grow path passes the integration and CSI conformance suites.
 * Node: `STAGE_UNSTAGE_VOLUME` and `EXPAND_VOLUME`. `GET_VOLUME_STATS` is not advertised.
-* Access modes: `SINGLE_NODE_WRITER` only. `RWX` and multi-node modes are not advertised.
+* Access mode: `SINGLE_NODE_SINGLE_WRITER` (`ReadWriteOncePod`, one pod) only. `ReadWriteOnce` (`SINGLE_NODE_WRITER`), `RWX`, and multi-node modes are rejected because a kouja volume cannot be shared by two pods.
 * No snapshots, clones, or volume statistics.
 
 `CreateVolume`:
@@ -698,7 +698,7 @@ If the pending record cannot be written, the driver does not call `CreateVolume`
 4. Wait for the device, verify its size, and format it with the requested filesystem only if it has no filesystem and the CSI request asks for one.
 5. Mount the device to the staging path.
 
-`NodePublishVolume` bind-mounts the staged path into the pod target. `NodeUnpublishVolume` unmounts the pod target. `NodeUnstageVolume` unmounts the staging path and logs out or disconnects the session.
+`NodePublishVolume` bind-mounts the staged path into the pod target. A volume is single-pod: `ControllerPublishVolume` rejects a second node while another live `VolumeAttachment` exists for the volume, and `NodePublishVolume` rejects a second pod target path for the same volume on the node and persists the owning target path. `NodeUnpublishVolume` unmounts the pod target and logs out or disconnects after the last publish is gone. `ReadWriteOncePod` (`SINGLE_NODE_SINGLE_WRITER`) also lets the Kubernetes scheduler keep a second pod Pending. `NodeUnstageVolume` unmounts the staging path and logs out or disconnects the session after the last publish is gone.
 
 `ControllerUnpublishVolume` calls `UnexportVolume` with `force=false`; if the target still reports an active session, it returns a retryable `FailedPrecondition` and the external-attacher retries. A stale session is cleaned up by an administrator with `force=true`, and the grant is revoked after a successful unexport.
 
@@ -1812,8 +1812,8 @@ The integration and fault suites run on a self-hosted Linux runner labeled `kouj
 | `deploy/kubernetes/rbac-node.yaml` | Create | Deployment | Grants the node plugin `get` and `patch` on CSINodes and `create` on Events. |
 | `deploy/kubernetes/controller-deployment.yaml` | Create | Deployment | Deploys the controller with a service account, provisioner, attacher, and resizer sidecars, socket `/csi/csi.sock`, leader-election IDs, probes, and the client TLS secret. |
 | `deploy/kubernetes/node-daemonset.yaml` | Create | Deployment | Deploys the node plugin as a privileged host-network DaemonSet with the node driver registrar, host paths, node client certificate, CA, control endpoint, and control-plane tolerations. |
-| `deploy/kubernetes/storageclass-iscsi.yaml` | Create | Deployment | Example StorageClass with the SRV record, protocol `iscsi`, required VG, `allowVolumeExpansion: true`, `reclaimPolicy: Delete`, and `volumeBindingMode: Immediate`. |
-| `deploy/kubernetes/storageclass-nvme-tcp.yaml` | Create | Deployment | Example StorageClass with the SRV record, protocol `nvme-tcp`, required VG, `allowVolumeExpansion: true`, `reclaimPolicy: Delete`, and `volumeBindingMode: Immediate`. |
+| `deploy/kubernetes/storageclass-iscsi.yaml` | Create | Deployment | Example StorageClass with the SRV record, protocol `iscsi`, required VG, `allowVolumeExpansion: true`, `reclaimPolicy: Delete`, and `volumeBindingMode: WaitForFirstConsumer`. |
+| `deploy/kubernetes/storageclass-nvme-tcp.yaml` | Create | Deployment | Example StorageClass with the SRV record, protocol `nvme-tcp`, required VG, `allowVolumeExpansion: true`, `reclaimPolicy: Delete`, and `volumeBindingMode: WaitForFirstConsumer`. |
 | `deploy/kubernetes/secret-csi-client-tls.example.yaml` | Create | Deployment | Template for the CSI controller and node certificates, keys, and CA; the real secrets are supplied by the operator. |
 | `deploy/kubernetes/kustomization.yaml` | Create | Deployment | Groups the namespace, CSIDriver, placement CRD, RBAC, controller, node, and example StorageClasses. |
 | `docs/api.md` | Create | Documentation | Documents the gRPC and HTTP methods, request fields, error reasons, and example calls. |

@@ -91,6 +91,9 @@ func (controller *Controller) CreateVolume(ctx context.Context, request *csipb.C
 	if request.GetName() == "" || request.GetCapacityRange().GetRequiredBytes() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "name and positive required_bytes are required")
 	}
+	if err := validateVolumeCapabilities(request.GetVolumeCapabilities()); err != nil {
+		return nil, err
+	}
 	storageClass := strings.TrimSpace(request.GetParameters()["class"])
 	if storageClass == "" {
 		storageClass = strings.TrimSpace(request.GetParameters()["storageClass"])
@@ -256,6 +259,9 @@ func (controller *Controller) deletePlacement(ctx context.Context, resourceUUID 
 }
 
 func (controller *Controller) ControllerPublishVolume(ctx context.Context, request *csipb.ControllerPublishVolumeRequest) (*csipb.ControllerPublishVolumeResponse, error) {
+	if err := validateOptionalAccessMode(request.GetVolumeCapability()); err != nil {
+		return nil, err
+	}
 	handle, err := ParseVolumeHandle(request.GetVolumeId())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -283,6 +289,13 @@ func (controller *Controller) ControllerPublishVolume(ctx context.Context, reque
 		strings.EqualFold(request.GetVolumeContext()["nodeFailurePolicy"], "force")
 	attachmentID := request.GetNodeId() + "|" + initiator
 	if controller.attachments != nil && request.GetNodeId() != "" {
+		otherNode, otherErr := controller.attachments.OtherAttachedNode(ctx, request.GetVolumeId(), request.GetNodeId())
+		if otherErr != nil {
+			return nil, status.Errorf(codes.Unavailable, "check existing volume attachment: %v", otherErr)
+		}
+		if otherNode != "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "volume is already published to node %s", otherNode)
+		}
 		resolved, resolveErr := controller.attachments.AttachmentID(ctx, request.GetVolumeId(), request.GetNodeId())
 		if resolveErr != nil {
 			return nil, status.Errorf(codes.Unavailable, "resolve volume attachment: %v", resolveErr)
@@ -400,22 +413,56 @@ func isNVMeProtocol(protocol string) bool {
 	}
 }
 
+// accessModeSupported reports whether kouja can enforce the access mode. A
+// kouja volume is single-pod, so only ReadWriteOncePod
+// (SINGLE_NODE_SINGLE_WRITER) is accepted; ReadWriteOnce would allow multiple
+// pods on the same node and is not supported.
+func accessModeSupported(mode csipb.VolumeCapability_AccessMode_Mode) bool {
+	return mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+}
+
+func validateVolumeCapabilities(capabilities []*csipb.VolumeCapability) error {
+	for _, capability := range capabilities {
+		if capability == nil || (capability.GetMount() == nil && capability.GetBlock() == nil) {
+			return status.Error(codes.InvalidArgument, "volume capability requires mount or block access")
+		}
+		mode := capability.GetAccessMode().GetMode()
+		if !accessModeSupported(mode) {
+			return status.Errorf(codes.InvalidArgument,
+				"access mode %s is not supported; only single-pod write (ReadWriteOncePod / SINGLE_NODE_SINGLE_WRITER) is supported", mode)
+		}
+	}
+	return nil
+}
+
+func validateOptionalAccessMode(capability *csipb.VolumeCapability) error {
+	if capability == nil {
+		return nil
+	}
+	mode := capability.GetAccessMode().GetMode()
+	if mode == csipb.VolumeCapability_AccessMode_UNKNOWN {
+		return nil
+	}
+	if !accessModeSupported(mode) {
+		return status.Errorf(codes.InvalidArgument,
+			"access mode %s is not supported; only single-pod write (ReadWriteOncePod / SINGLE_NODE_SINGLE_WRITER) is supported", mode)
+	}
+	return nil
+}
+
 func (controller *Controller) ValidateVolumeCapabilities(_ context.Context, request *csipb.ValidateVolumeCapabilitiesRequest) (*csipb.ValidateVolumeCapabilitiesResponse, error) {
 	if request.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	for _, capability := range request.GetVolumeCapabilities() {
-		if capability.GetMount() == nil && capability.GetBlock() == nil {
-			continue
-		}
-		mode := capability.GetAccessMode().GetMode()
-		if mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER || mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER {
-			return &csipb.ValidateVolumeCapabilitiesResponse{Confirmed: &csipb.ValidateVolumeCapabilitiesResponse_Confirmed{
-				VolumeCapabilities: request.GetVolumeCapabilities(),
-			}}, nil
-		}
+	if len(request.GetVolumeCapabilities()) == 0 {
+		return &csipb.ValidateVolumeCapabilitiesResponse{Message: "at least one volume capability is required"}, nil
 	}
-	return &csipb.ValidateVolumeCapabilitiesResponse{Message: "only single-node write access is supported"}, nil
+	if err := validateVolumeCapabilities(request.GetVolumeCapabilities()); err != nil {
+		return &csipb.ValidateVolumeCapabilitiesResponse{Message: status.Convert(err).Message()}, nil
+	}
+	return &csipb.ValidateVolumeCapabilitiesResponse{Confirmed: &csipb.ValidateVolumeCapabilitiesResponse_Confirmed{
+		VolumeCapabilities: request.GetVolumeCapabilities(),
+	}}, nil
 }
 
 func (controller *Controller) ListVolumes(ctx context.Context, request *csipb.ListVolumesRequest) (*csipb.ListVolumesResponse, error) {

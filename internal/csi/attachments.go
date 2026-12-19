@@ -21,6 +21,7 @@ var ErrAttachmentNotFound = errors.New("csi: volume attachment not found")
 // attach reuses it, while a new VolumeAttachment gets a new credential.
 type AttachmentLookup interface {
 	AttachmentID(ctx context.Context, volumeHandle, nodeID string) (string, error)
+	OtherAttachedNode(ctx context.Context, volumeHandle, nodeID string) (string, error)
 }
 
 type PolicyLookup interface {
@@ -70,6 +71,32 @@ func (lookup *KubernetesAttachmentLookup) AttachmentID(ctx context.Context, volu
 		}
 	}
 	return "", fmt.Errorf("%w: %s on %s", ErrAttachmentNotFound, persistentVolume.Name, nodeID)
+}
+
+// OtherAttachedNode returns a node that already has a live VolumeAttachment
+// for the volume. kouja volumes are single-node/single-pod, so publishing to a
+// second node while one is attached must fail instead of creating a second
+// session against the same target.
+func (lookup *KubernetesAttachmentLookup) OtherAttachedNode(ctx context.Context, volumeHandle, nodeID string) (string, error) {
+	persistentVolume, err := lookup.persistentVolume(ctx, volumeHandle)
+	if err != nil {
+		return "", err
+	}
+	attachments, err := lookup.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", fmt.Errorf("csi: list volume attachments: %w", err)
+	}
+	for index := range attachments.Items {
+		attachment := &attachments.Items[index]
+		if attachment.Spec.Source.PersistentVolumeName == nil || *attachment.Spec.Source.PersistentVolumeName != persistentVolume.Name {
+			continue
+		}
+		if attachment.DeletionTimestamp != nil || attachment.Spec.NodeName == "" || attachment.Spec.NodeName == nodeID {
+			continue
+		}
+		return attachment.Spec.NodeName, nil
+	}
+	return "", nil
 }
 
 func (lookup *KubernetesAttachmentLookup) NodeFailurePolicy(ctx context.Context, volumeHandle string) (string, error) {

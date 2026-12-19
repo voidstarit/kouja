@@ -36,7 +36,7 @@ metadata:
   name: %s
   namespace: %s
 spec:
-  accessModes: [ReadWriteOnce]
+  accessModes: [ReadWriteOncePod]
   resources:
     requests:
       storage: 64Mi
@@ -83,6 +83,122 @@ spec:
 	if !strings.Contains(logs, "kouja-csi-write-read-ok") {
 		t.Fatalf("pod did not complete the read/write check:\n%s", logs)
 	}
+}
+
+// TestCSIReadWriteOncePodExclusive verifies that a second pod cannot attach
+// the same volume on the same node even when it bypasses the scheduler with a
+// direct nodeName.
+func bddTestCSIReadWriteOncePodExclusive(t testing.TB) {
+	if os.Getenv("KOUJA_E2E") != "1" {
+		t.Skip("set KOUJA_E2E=1 with a kubeconfig and installed kouja CSI driver")
+	}
+	namespace := envOrDefault("KOUJA_E2E_NAMESPACE", "kouja-csi")
+	storageClass := envOrDefault("KOUJA_E2E_STORAGECLASS", "kouja-e2e")
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	pvcName := "kouja-rwop-pvc-" + suffix
+	firstPod := "kouja-rwop-first-" + suffix
+	secondPod := "kouja-rwop-second-" + suffix
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	firstManifest := fmt.Sprintf(`apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      storage: 64Mi
+  storageClassName: %s
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  restartPolicy: Never
+  containers:
+    - name: sleeper
+      image: busybox:1.36
+      command: ["sh", "-c", "echo ready > /data/ready; sleep 300"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %s
+`, pvcName, namespace, storageClass, firstPod, namespace, pvcName)
+	run(t, ctx, firstManifest, "apply", "-f", "-")
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cleanupCancel()
+		for _, pod := range []string{secondPod, firstPod} {
+			_ = kubectl(t, cleanupCtx, nil, "delete", "pod", pod, "-n", namespace, "--ignore-not-found", "--wait=true")
+		}
+		_ = kubectl(t, cleanupCtx, nil, "delete", "pvc", pvcName, "-n", namespace, "--ignore-not-found", "--wait=true")
+	})
+	waitForPhase(t, ctx, namespace, firstPod, "Running")
+	nodeName := strings.TrimSpace(kubectl(t, ctx, nil, "get", "pod", firstPod, "-n", namespace, "-o", "jsonpath={.spec.nodeName}"))
+	if nodeName == "" {
+		t.Fatal("first pod has no nodeName")
+	}
+
+	secondManifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  nodeName: %s
+  restartPolicy: Never
+  containers:
+    - name: sleeper
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 300"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %s
+`, secondPod, namespace, nodeName, pvcName)
+	run(t, ctx, secondManifest, "apply", "-f", "-")
+
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		phase := strings.TrimSpace(kubectl(t, ctx, nil, "get", "pod", secondPod, "-n", namespace, "-o", "jsonpath={.status.phase}"))
+		if phase == "Running" {
+			t.Fatal("second pod started using a ReadWriteOncePod volume already used by the first pod")
+		}
+		if strings.Contains(podEvents(t, ctx, namespace, secondPod), "already published to another pod") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("second pod was not rejected by the node plugin:\n%s", podEvents(t, ctx, namespace, secondPod))
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for second pod rejection: %v", ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if phase := strings.TrimSpace(kubectl(t, ctx, nil, "get", "pod", firstPod, "-n", namespace, "-o", "jsonpath={.status.phase}")); phase != "Running" {
+		t.Fatalf("first pod was disrupted by the second publish: phase=%s", phase)
+	}
+}
+
+func podEvents(t testing.TB, ctx context.Context, namespace, podName string) string {
+	t.Helper()
+	command := exec.CommandContext(ctx, "kubectl", "get", "events", "-n", namespace,
+		"--field-selector", "involvedObject.name="+podName,
+		"-o", "jsonpath={range .items[*]}{.message}{'\\n'}{end}") //nolint:gosec // test harness invokes kubectl
+	output, _ := command.CombinedOutput()
+	return string(output)
 }
 
 func envOrDefault(key, fallback string) string {
@@ -161,7 +277,7 @@ metadata:
   name: %s
   namespace: %s
 spec:
-  accessModes: [ReadWriteOnce]
+  accessModes: [ReadWriteOncePod]
   resources:
     requests:
       storage: 64Mi

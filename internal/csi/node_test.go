@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func fakeCommands(t testing.TB) {
@@ -272,6 +274,80 @@ func bddTestNodeSetAgentAndNoop(t testing.TB) {
 	}
 	if _, _, err := node.mountedDevice(context.Background(), "vol", "/not-mounted"); err == nil {
 		t.Fatal("unmounted device lookup did not fail")
+	}
+}
+
+func nodePublishRequest(volumeID, targetPath string, mode csipb.VolumeCapability_AccessMode_Mode) *csipb.NodePublishVolumeRequest {
+	return &csipb.NodePublishVolumeRequest{
+		VolumeId: volumeID, TargetPath: targetPath,
+		PublishContext: map[string]string{
+			"protocol": "iscsi", "target": "iqn.target", "portal": "127.0.0.1:3260",
+			"lun": "0", "username": "user", "credential": "secret",
+		},
+		VolumeCapability: &csipb.VolumeCapability{
+			AccessMode: &csipb.VolumeCapability_AccessMode{Mode: mode},
+			AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		},
+	}
+}
+
+func TestNodePublishRejectsSecondPod(t *testing.T) {
+	fakeCommands(t)
+	previous := iscsiInitiatorPath
+	iscsiInitiatorPath = filepath.Join(t.TempDir(), "initiatorname.iscsi")
+	t.Cleanup(func() { iscsiInitiatorPath = previous })
+	node := NewNode("node-1", "iqn.test", "ext4")
+	statePath := filepath.Join(t.TempDir(), "connections.json")
+	if err := node.SetStateFile(statePath); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+
+	volumeID := "vol-rwop"
+	rwop := csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+	if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(volumeID, first, rwop)); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(volumeID, second, rwop)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("second publish = %v, want FailedPrecondition", err)
+	}
+	node.mu.Lock()
+	targetCount := len(node.targets[volumeID])
+	node.mu.Unlock()
+	if targetCount != 1 {
+		t.Fatalf("target paths = %d, want 1", targetCount)
+	}
+	if _, err := node.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{
+		VolumeId: volumeID, TargetPath: first,
+	}); err != nil {
+		t.Fatalf("unpublish: %v", err)
+	}
+	if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(volumeID, second, rwop)); err != nil {
+		t.Fatalf("publish after unpublish: %v", err)
+	}
+
+	for _, mode := range []csipb.VolumeCapability_AccessMode_Mode{
+		csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+	} {
+		if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(
+			"vol-unsupported", second, mode,
+		)); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("unsupported access mode %s publish = %v", mode, err)
+		}
+	}
+
+	// The owning target path survives a node plugin restart, so a new pod is
+	// still rejected even if kubelet retries publish after the restart.
+	restarted := NewNode("node-1", "iqn.test", "ext4")
+	if err := restarted.SetStateFile(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.NodePublishVolume(context.Background(), nodePublishRequest(
+		volumeID, first, rwop,
+	)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("publish from another pod after restart = %v", err)
 	}
 }
 
