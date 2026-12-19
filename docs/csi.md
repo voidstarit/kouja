@@ -174,7 +174,7 @@ parameters:
   nodeFailurePolicy: wait
 reclaimPolicy: Delete
 allowVolumeExpansion: true
-volumeBindingMode: Immediate
+volumeBindingMode: WaitForFirstConsumer
 ```
 
 Parameters:
@@ -223,8 +223,8 @@ single pod per volume at both layers:
 * `ReadWriteOncePod` additionally lets the Kubernetes scheduler keep a second
   pod Pending across the cluster.
 
-`volumeBindingMode: WaitForFirstConsumer` is recommended so the PVC is
-provisioned after the consuming pod is scheduled.
+Set `volumeBindingMode: WaitForFirstConsumer` so the PVC is provisioned after
+the consuming pod is scheduled.
 
 To expose multiple backends from the same host, map classes on the agent and
 reference them from separate Kubernetes StorageClasses:
@@ -249,7 +249,7 @@ parameters:
   initiator: iqn.2026-11.io.kouja:kind-node
 reclaimPolicy: Delete
 allowVolumeExpansion: true
-volumeBindingMode: Immediate
+volumeBindingMode: WaitForFirstConsumer
 ```
 
 The controller filters hosts by the capacity response's storage class, so a
