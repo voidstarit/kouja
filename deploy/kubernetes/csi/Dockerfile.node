@@ -1,8 +1,22 @@
-FROM debian:13-slim
+ARG ALPINE_VERSION=3.24
+FROM alpine:${ALPINE_VERSION}
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates open-iscsi nvme-cli e2fsprogs util-linux \
-    && rm -rf /var/lib/apt/lists/*
+# Upgrade the base packages and install the host tooling used by the CSI node
+# plugin: iscsiadm, nvme, LVM/device-mapper, udevadm, and filesystem tools.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
+        ca-certificates \
+        device-mapper \
+        e2fsprogs \
+        e2fsprogs-extra \
+        eudev \
+        lvm2 \
+        nvme-cli \
+        open-iscsi \
+        tzdata \
+        util-linux \
+        xfsprogs \
+        xfsprogs-extra
 
 COPY kouja-csi-node /usr/local/bin/kouja-csi-node
 COPY entrypoint-node.sh /entrypoint-node.sh
