@@ -3,7 +3,8 @@
 The release workflow builds static Linux x86_64/amd64 binaries for every
 command under `cmd/`, packages them, and publishes the archive and checksums
 as a GitHub release. It also builds three `linux/amd64` container images and
-pushes them to GitHub Container Registry.
+pushes them to GitHub Container Registry and to the configured custom Docker
+registry.
 
 ## Create a release
 
@@ -66,7 +67,15 @@ publishing.
 
 After the archive is published, the `Release` workflow calls the reusable
 `Docker images` workflow to build the repository `Dockerfile` targets and push
-them to GitHub Container Registry:
+them to GitHub Container Registry and to the custom Docker registry configured
+with the repository secrets `DOCKER_REGISTRY_BASE_URL`,
+`DOCKER_REGISTRY_USERNAME`, and `DOCKER_REGISTRY_PASSWORD`. The custom image
+names use `<DOCKER_REGISTRY_BASE_URL>/<image>` (for example, if the base URL is
+`registry.example.com/team`, the images are
+`registry.example.com/team/kouja-agent`, `registry.example.com/team/csi-controller`,
+and `registry.example.com/team/csi-driver`). Any `http://` or `https://` scheme
+and trailing slash on the base URL are ignored for image naming; the registry
+host is used for login. The images on GitHub Container Registry are:
 
 | Image | Contents |
 | --- | --- |
@@ -98,13 +107,13 @@ For Kubernetes, use `csi-controller` for the controller Deployment and
 `csi-driver` (with `node` as the first node container argument) or a dedicated
 node image for the DaemonSet.
 
-For a `v0.2.0` release all images are published as:
+For a `v0.2.0` release all images are published under each registry base as:
 
 ```text
-ghcr.io/<owner>/<image>:v0.2.0   # exact release tag
-ghcr.io/<owner>/<image>:0.2.0    # normalized semver
-ghcr.io/<owner>/<image>:0.2      # major.minor
-ghcr.io/<owner>/<image>:latest   # newest stable release
+<registry-base>/<image>:v0.2.0   # exact release tag
+<registry-base>/<image>:0.2.0    # normalized semver
+<registry-base>/<image>:0.2      # major.minor
+<registry-base>/<image>:latest   # newest stable release
 ```
 
 Prerelease tags such as `v0.3.0-rc.1` only receive the exact and normalized
