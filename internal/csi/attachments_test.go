@@ -45,6 +45,12 @@ func bddTestKubernetesAttachmentLookup(t testing.TB) {
 	if id, err := lookup.AttachmentID(context.Background(), handle, "other"); err == nil || id != "" {
 		t.Fatalf("missing attachment = %q, %v", id, err)
 	}
+	if other, err := lookup.OtherAttachedNode(context.Background(), handle, nodeID); err != nil || other != "" {
+		t.Fatalf("same-node attachment = %q, %v", other, err)
+	}
+	if other, err := lookup.OtherAttachedNode(context.Background(), handle, "other"); err != nil || other != nodeID {
+		t.Fatalf("other-node attachment = %q, %v", other, err)
+	}
 	if policy, err := lookup.NodeFailurePolicy(context.Background(), handle); err != nil || policy != "wait" {
 		t.Fatalf("policy = %q, %v", policy, err)
 	}

@@ -537,6 +537,7 @@ The in-project CSI driver name is `kouja.csi.voidstarit.com`. It provides:
 
 - dynamic provisioning and deletion;
 - controller attach/detach;
+- `ReadWriteOncePod` access mode (one pod per volume; `ReadWriteOnce` is rejected);
 - iSCSI or NVMe/TCP node connection and mounting;
 - durable `KoujaVolumePlacement` records;
 - static host lists or DNS SRV discovery;

@@ -193,6 +193,39 @@ The initiator value is passed through the PV's volume context. A production
 deployment should derive it from the CSINode annotation described in the
 design rather than storing a single cluster-wide IQN.
 
+## Access modes
+
+The driver supports only `ReadWriteOncePod` (`SINGLE_NODE_SINGLE_WRITER`). A
+kouja volume belongs to one pod, so `ReadWriteOnce` (`SINGLE_NODE_WRITER`),
+`ReadWriteMany`, `ReadOnlyMany`, and multi-node modes are rejected. PVCs must
+request `ReadWriteOncePod`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kouja-single-pod
+spec:
+  accessModes: [ReadWriteOncePod]
+  storageClassName: kouja-nvme
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+`ReadWriteOncePod` requires Kubernetes 1.29 or newer. The driver enforces a
+single pod per volume at both layers:
+
+* `ControllerPublishVolume` rejects a second node while another live
+  `VolumeAttachment` exists for the volume.
+* `NodePublishVolume` rejects a second pod target path for the same volume on
+  the node; the owning target path is persisted in the node connection state.
+* `ReadWriteOncePod` additionally lets the Kubernetes scheduler keep a second
+  pod Pending across the cluster.
+
+`volumeBindingMode: WaitForFirstConsumer` is recommended so the PVC is
+provisioned after the consuming pod is scheduled.
+
 To expose multiple backends from the same host, map classes on the agent and
 reference them from separate Kubernetes StorageClasses:
 

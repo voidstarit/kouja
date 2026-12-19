@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ type Node struct {
 
 	mu          sync.Mutex
 	connections map[string]connection
+	targets     map[string]map[string]struct{}
 	stateFile   string
 
 	agentEndpoint string
@@ -52,7 +54,11 @@ func NewNode(nodeID, initiator, fsType string) *Node {
 	if fsType == "" {
 		fsType = "ext4"
 	}
-	return &Node{NodeID: nodeID, Initiator: initiator, FsType: fsType, connections: map[string]connection{}}
+	return &Node{
+		NodeID: nodeID, Initiator: initiator, FsType: fsType,
+		connections: map[string]connection{},
+		targets:     map[string]map[string]struct{}{},
+	}
 }
 
 // SetStateFile makes the node plugin persist its iSCSI/NVMe connection map so
@@ -78,16 +84,28 @@ func (node *Node) SetStateFile(path string) error {
 	}
 	for volumeID, value := range stored {
 		node.connections[volumeID] = value.connection()
+		if len(value.Targets) > 0 {
+			paths := make(map[string]struct{}, len(value.Targets))
+			for _, target := range value.Targets {
+				if target != "" {
+					paths[target] = struct{}{}
+				}
+			}
+			if len(paths) > 0 {
+				node.targets[volumeID] = paths
+			}
+		}
 	}
 	return nil
 }
 
 type storedConnection struct {
-	Protocol string `json:"protocol"`
-	Target   string `json:"target"`
-	Portal   string `json:"portal"`
-	LUN      string `json:"lun"`
-	Device   string `json:"device"`
+	Protocol string   `json:"protocol"`
+	Target   string   `json:"target"`
+	Portal   string   `json:"portal"`
+	LUN      string   `json:"lun"`
+	Device   string   `json:"device"`
+	Targets  []string `json:"targets,omitempty"`
 }
 
 func (value storedConnection) connection() connection {
@@ -103,9 +121,14 @@ func (node *Node) persistConnectionsLocked() error {
 	}
 	stored := make(map[string]storedConnection, len(node.connections))
 	for volumeID, value := range node.connections {
+		var targets []string
+		for target := range node.targets[volumeID] {
+			targets = append(targets, target)
+		}
+		sort.Strings(targets)
 		stored[volumeID] = storedConnection{
 			Protocol: value.protocol, Target: value.target, Portal: value.portal,
-			LUN: value.lun, Device: value.device,
+			LUN: value.lun, Device: value.device, Targets: targets,
 		}
 	}
 	data, err := json.Marshal(stored)
@@ -201,6 +224,9 @@ func (node *Node) NodePublishVolume(ctx context.Context, request *csipb.NodePubl
 	if request.GetVolumeCapability().GetMount() == nil {
 		return nil, status.Error(codes.InvalidArgument, "only mount volumes are supported")
 	}
+	if err := validateOptionalAccessMode(request.GetVolumeCapability()); err != nil {
+		return nil, err
+	}
 	protocol := request.GetPublishContext()["protocol"]
 	if protocol == "" {
 		protocol = request.GetVolumeContext()["protocol"]
@@ -212,17 +238,37 @@ func (node *Node) NodePublishVolume(ctx context.Context, request *csipb.NodePubl
 	if mounted {
 		return &csipb.NodePublishVolumeResponse{}, nil
 	}
-	var attached connection
-	switch strings.ToLower(protocol) {
-	case "", "iscsi":
-		attached, err = node.connectISCSI(ctx, request)
-	case "nvme", "nvme-tcp", "nvme_tcp":
-		attached, err = node.connectNVMe(ctx, request)
-	default:
-		return nil, status.Errorf(codes.Unimplemented, "node publish for protocol %q is not implemented", protocol)
+	volumeID := request.GetVolumeId()
+	targetPath := request.GetTargetPath()
+	node.mu.Lock()
+	attached, found := node.connections[volumeID]
+	if found {
+		targets := node.targets[volumeID]
+		if len(targets) == 0 {
+			node.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, "volume is already published on this node")
+		}
+		for existing := range targets {
+			if existing != targetPath {
+				node.mu.Unlock()
+				return nil, status.Error(codes.FailedPrecondition, "volume is already published to another pod on this node")
+			}
+		}
 	}
-	if err != nil {
-		return nil, err
+	node.mu.Unlock()
+	newConnection := !found
+	if newConnection {
+		switch strings.ToLower(protocol) {
+		case "", "iscsi":
+			attached, err = node.connectISCSI(ctx, request)
+		case "nvme", "nvme-tcp", "nvme_tcp":
+			attached, err = node.connectNVMe(ctx, request)
+		default:
+			return nil, status.Errorf(codes.Unimplemented, "node publish for protocol %q is not implemented", protocol)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	fsType := request.GetVolumeCapability().GetMount().GetFsType()
 	if fsType == "" {
@@ -234,22 +280,42 @@ func (node *Node) NodePublishVolume(ctx context.Context, request *csipb.NodePubl
 	if err := ensureFilesystem(ctx, attached.device, fsType); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if err := os.MkdirAll(request.GetTargetPath(), 0o750); err != nil {
+	if err := os.MkdirAll(targetPath, 0o750); err != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("create target path: %v", err))
 	}
 	args := []string{"-t", fsType}
 	if request.GetReadonly() {
 		args = append(args, "-o", "ro")
 	}
-	args = append(args, attached.device, request.GetTargetPath())
+	args = append(args, attached.device, targetPath)
 	node.mu.Lock()
-	node.connections[request.GetVolumeId()] = attached
+	node.connections[volumeID] = attached
+	paths := node.targets[volumeID]
+	if paths == nil {
+		paths = map[string]struct{}{}
+		node.targets[volumeID] = paths
+	}
+	paths[targetPath] = struct{}{}
 	persistErr := node.persistConnectionsLocked()
 	node.mu.Unlock()
 	if persistErr != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("persist connection state: %v", persistErr))
 	}
 	if err := run(ctx, "mount", args...); err != nil {
+		node.mu.Lock()
+		if paths := node.targets[volumeID]; paths != nil {
+			delete(paths, targetPath)
+			if len(paths) == 0 {
+				delete(node.targets, volumeID)
+			}
+		}
+		if newConnection {
+			if current, ok := node.connections[volumeID]; ok && current.device == attached.device {
+				delete(node.connections, volumeID)
+			}
+		}
+		_ = node.persistConnectionsLocked()
+		node.mu.Unlock()
 		return nil, status.Error(codes.Internal, fmt.Sprintf("mount %s: %v", attached.device, err))
 	}
 	return &csipb.NodePublishVolumeResponse{}, nil
@@ -264,9 +330,24 @@ func (node *Node) NodeUnpublishVolume(ctx context.Context, request *csipb.NodeUn
 			return nil, status.Error(codes.Internal, fmt.Sprintf("unmount target: %v", err))
 		}
 	}
+	volumeID := request.GetVolumeId()
 	node.mu.Lock()
-	connection, found := node.connections[request.GetVolumeId()]
-	delete(node.connections, request.GetVolumeId())
+	if paths := node.targets[volumeID]; paths != nil {
+		delete(paths, request.GetTargetPath())
+		if len(paths) == 0 {
+			delete(node.targets, volumeID)
+		}
+	}
+	if len(node.targets[volumeID]) > 0 {
+		persistErr := node.persistConnectionsLocked()
+		node.mu.Unlock()
+		if persistErr != nil {
+			slog.Warn("failed to persist CSI connection state", "error", persistErr)
+		}
+		return &csipb.NodeUnpublishVolumeResponse{}, nil
+	}
+	connection, found := node.connections[volumeID]
+	delete(node.connections, volumeID)
 	persistErr := node.persistConnectionsLocked()
 	node.mu.Unlock()
 	if persistErr != nil {

@@ -21,4 +21,7 @@ var _ = Describe("unit tests", func() {
 	It("TestCSICredentialRotationOnReattach", func() {
 		bddTestCSICredentialRotationOnReattach(GinkgoTB())
 	})
+	It("TestCSIReadWriteOncePodExclusive", func() {
+		bddTestCSIReadWriteOncePodExclusive(GinkgoTB())
+	})
 })
