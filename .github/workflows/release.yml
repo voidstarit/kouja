@@ -141,5 +141,6 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/docker-image.yml
+    secrets: inherit
     with:
       tag: ${{ inputs.tag || github.ref_name }}
