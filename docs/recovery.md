@@ -143,8 +143,11 @@ its connection map at:
 
 The file is written with mode `0600` and is removed/updated on unpublish. It
 lets `NodeUnpublishVolume` log out and delete the iSCSI node entry after the
-plugin process restarts. Unpublish and delete are also idempotent when the
-agent target is already absent.
+plugin process restarts. Each connection records all pod target paths mounted
+from the same device on the node; unpublish only logs out after the last path
+is gone, and legacy state without target paths is recovered from mountinfo.
+Unpublish and delete are also idempotent when the agent target is already
+absent.
 
 At startup the node plugin re-logs in recorded iSCSI sessions whose
 `node.startup` is `manual` and whose session is gone. This covers a volume that

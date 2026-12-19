@@ -96,6 +96,29 @@ the export in place, while `force` tears it down. `DeleteVolume` uses the same
 NVMe force path after detachment; iSCSI deletion remains conservative and
 continues to return `SESSION_ACTIVE` until the session is gone.
 
+## Shared volumes on one node
+
+Kubernetes `ReadWriteOnce` allows several pods on the same node to use one
+CSI volume. The node plugin shares one iSCSI session or NVMe/TCP connection
+across those pods and reference-counts their target paths:
+
+* `NodePublishVolume` reuses a live connection for the same volume instead of
+  logging in or connecting again, and records the pod target path in
+  `connections.json`.
+* `NodeUnpublishVolume` unmounts only its own target path. It logs out or
+  disconnects only after the last target path for the volume has been removed.
+* If a state file from an older release has no target paths, or a mount is not
+  in the state file, the node plugin recovers still-mounted paths from the
+  device's mountinfo entries before deciding to tear down the session. This
+  makes a node-plugin upgrade safe while multiple pods still mount the volume.
+
+Workloads that need strict one-pod-per-volume semantics can use the
+`ReadWriteOncePod` access mode. The controller accepts
+`SINGLE_NODE_SINGLE_WRITER` (`ReadWriteOncePod`'s CSI mapping) and Kubernetes
+enforces the single-pod restriction. Neither `ReadWriteOnce` nor
+`ReadWriteOncePod` is RWX across nodes; use a shared filesystem or
+application-level replication for multi-node writers.
+
 ## Expansion
 
 The controller and node advertise `EXPAND_VOLUME`; the controller expansion
@@ -129,7 +152,8 @@ plugin also persists its connection map at
 `/var/lib/kubelet/plugins/kouja.csi.voidstarit.com/connections.json` (override
 with `--state-file`). The file is mode `0600` and lets `NodeUnpublishVolume`
 log out and delete the iSCSI node entry after a plugin restart, even though the
-in-memory map was lost.
+in-memory map was lost. Each entry also records every pod target path mounted
+from that connection so a restart preserves its reference count.
 
 On startup the node plugin also reconciles its recorded iSCSI connections. A
 session whose open-iscsi node record has `node.startup = manual` is logged in
