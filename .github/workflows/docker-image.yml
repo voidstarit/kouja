@@ -197,6 +197,9 @@ jobs:
           platforms: linux/amd64
           pull: true
           push: true
+          # Harbor projects with vulnerability/signature pull policies reject the
+          # unscannable provenance attestation child manifest with HTTP 412.
+          provenance: false
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             VERSION=${{ inputs.tag }}
