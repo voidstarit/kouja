@@ -55,12 +55,15 @@ jobs:
         include:
           - image: kouja-agent
             target: kouja-agent
+            no_cache_filter: runtime
             description: "Kouja host agent, backup, and restore commands"
           - image: csi-controller
             target: csi-controller
+            no_cache_filter: csi-controller
             description: "Kouja CSI controller plugin for the Kubernetes Deployment (non-root)"
           - image: csi-driver
             target: csi-driver
+            no_cache_filter: runtime
             description: "Kouja CSI controller and node plugins"
     env:
       RELEASE_TAG: ${{ inputs.tag }}
@@ -200,6 +203,9 @@ jobs:
           # Harbor projects with vulnerability/signature pull policies reject the
           # unscannable provenance attestation child manifest with HTTP 412.
           provenance: false
+          # Always rerun the runtime apk upgrade stage so new Alpine security
+          # fixes are installed instead of reusing a cached layer.
+          no-cache-filter: ${{ matrix.no_cache_filter }}
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             VERSION=${{ inputs.tag }}
