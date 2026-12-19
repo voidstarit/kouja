@@ -150,19 +150,11 @@ jobs:
             echo "release tag ${RELEASE_TAG} is not a semantic version" >&2
             exit 1
           fi
-          major="${version%%.*}"
-          remainder="${version#*.}"
-          minor="${remainder%%.*}"
-          prerelease=""
-          case "${version}" in
-            *-*) prerelease=1 ;;
-          esac
           # Re-add the v prefix with the sanitized version so a tag carrying
           # semver build metadata (+build) never produces an invalid tag.
+          # Publish only immutable version tags; mutable major.minor and
+          # latest tags are intentionally not created.
           version_tags=("v${version}" "${version}")
-          if [ -z "${prerelease}" ]; then
-            version_tags+=("${major}.${minor}" "latest")
-          fi
           {
             echo "version=${version}"
             echo "tags<<TAGS"

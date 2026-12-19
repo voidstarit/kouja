@@ -112,13 +112,11 @@ For a `v0.2.0` release all images are published under each registry base as:
 ```text
 <registry-base>/<image>:v0.2.0   # exact release tag
 <registry-base>/<image>:0.2.0    # normalized semver
-<registry-base>/<image>:0.2      # major.minor
-<registry-base>/<image>:latest   # newest stable release
 ```
 
-Prerelease tags such as `v0.3.0-rc.1` only receive the exact and normalized
-version tags, not `major.minor` or `latest`. Images are built for
-`linux/amd64`, matching the release archive.
+Only immutable version tags are published; mutable `major.minor` and
+`latest` tags are not created. Images are built for `linux/amd64`, matching
+the release archive.
 
 Every pushed image digest on both registries is signed with cosign using
 GitHub Actions keyless OIDC signing (`id-token: write`). No signing key secret
