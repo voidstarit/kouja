@@ -192,8 +192,8 @@ spec:
               mountPath: /csi
         - name: kouja-controller
           # Control-plane-only image: unprivileged, no host block device or LVM
-          # tooling. Pin an immutable release tag instead of :latest.
-          image: ghcr.io/voidstarit/csi-controller:latest
+          # tooling. Pin an immutable release tag; mutable latest is not published.
+          image: ghcr.io/voidstarit/csi-controller:v0.3.3
           imagePullPolicy: Always
           securityContext:
             runAsNonRoot: true

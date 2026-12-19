@@ -573,8 +573,9 @@ docker build -t kouja/csi-node:latest build/csi-node
 
 Push the images to a registry reachable by the cluster, or load them into the
 node runtime. The sample manifest points the controller at
-`ghcr.io/voidstarit/csi-controller:latest`; replace that with the tag you
-publish, or with the locally built tag.
+`ghcr.io/voidstarit/csi-controller:v0.3.3`; replace that with the release tag
+you publish, or with the locally built tag. Published images use immutable
+version tags only; no `latest` or `major.minor` tags are pushed.
 
 ### Prepare Kubernetes secrets
 
