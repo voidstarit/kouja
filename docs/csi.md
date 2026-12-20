@@ -195,10 +195,8 @@ design rather than storing a single cluster-wide IQN.
 
 ## Access modes
 
-The driver supports only `ReadWriteOncePod` (`SINGLE_NODE_SINGLE_WRITER`). A
-kouja volume belongs to one pod, so `ReadWriteOnce` (`SINGLE_NODE_WRITER`),
-`ReadWriteMany`, `ReadOnlyMany`, and multi-node modes are rejected. PVCs must
-request `ReadWriteOncePod`:
+Kouja volumes are single-node and single-pod. Kubernetes PVCs should request
+`ReadWriteOncePod` (`SINGLE_NODE_SINGLE_WRITER`):
 
 ```yaml
 apiVersion: v1
@@ -213,8 +211,21 @@ spec:
       storage: 1Gi
 ```
 
+For CSI compatibility, the driver also accepts the legacy
+`SINGLE_NODE_WRITER` capability in `CreateVolume`,
+`ValidateVolumeCapabilities`, `ControllerPublishVolume`, and
+`NodePublishVolume`. The CSI spec requires plugins that support
+`SINGLE_NODE_SINGLE_WRITER` to accept `SINGLE_NODE_WRITER` so older container
+orchestrators and Kubernetes sidecars continue to work. Accepting the legacy
+capability does not allow multiple pods to share a volume: kouja still enforces
+single-node and single-pod exclusivity at the controller and node layers.
+
+`ReadWriteMany`, `ReadOnlyMany`, `SINGLE_NODE_MULTI_WRITER`, and multi-node
+modes remain unsupported and are rejected.
+
 `ReadWriteOncePod` requires Kubernetes 1.29 or newer. The driver enforces a
-single pod per volume at both layers:
+single pod per volume at both layers, regardless of whether Kubernetes sends
+the `SINGLE_NODE_SINGLE_WRITER` or legacy `SINGLE_NODE_WRITER` capability:
 
 * `ControllerPublishVolume` rejects a second node while another live
   `VolumeAttachment` exists for the volume.

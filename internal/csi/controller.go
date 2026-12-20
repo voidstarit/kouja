@@ -413,12 +413,16 @@ func isNVMeProtocol(protocol string) bool {
 	}
 }
 
-// accessModeSupported reports whether kouja can enforce the access mode. A
-// kouja volume is single-pod, so only ReadWriteOncePod
-// (SINGLE_NODE_SINGLE_WRITER) is accepted; ReadWriteOnce would allow multiple
-// pods on the same node and is not supported.
+// accessModeSupported reports whether kouja accepts the access mode. A kouja
+// volume is always single-node and single-pod, and kouja enforces that
+// exclusivity at attach and node-publish time regardless of the requested mode.
+// SINGLE_NODE_SINGLE_WRITER is ReadWriteOncePod. The CSI spec requires plugins
+// that support SINGLE_NODE_SINGLE_WRITER to also accept the legacy
+// SINGLE_NODE_WRITER mode so older COs and Kubernetes sidecars continue to
+// work. Multi-node and single-node multi-writer modes remain unsupported.
 func accessModeSupported(mode csipb.VolumeCapability_AccessMode_Mode) bool {
-	return mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+	return mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER ||
+		mode == csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
 }
 
 func validateVolumeCapabilities(capabilities []*csipb.VolumeCapability) error {
@@ -429,7 +433,8 @@ func validateVolumeCapabilities(capabilities []*csipb.VolumeCapability) error {
 		mode := capability.GetAccessMode().GetMode()
 		if !accessModeSupported(mode) {
 			return status.Errorf(codes.InvalidArgument,
-				"access mode %s is not supported; only single-pod write (ReadWriteOncePod / SINGLE_NODE_SINGLE_WRITER) is supported", mode)
+				"access mode %s is not supported; supported modes are single-pod write "+
+					"(ReadWriteOncePod / SINGLE_NODE_SINGLE_WRITER) and legacy SINGLE_NODE_WRITER", mode)
 		}
 	}
 	return nil

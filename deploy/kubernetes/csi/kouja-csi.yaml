@@ -107,8 +107,10 @@ spec:
 ---
 # The parameters can select a raw LVM VG (`vg`) or a host-configured storage
 # class (`class`, for example nvme/ssd/hdd). Use one or the other.
-# Kouja volumes are single-pod: PVCs must request accessModes:
-# [ReadWriteOncePod]. ReadWriteOnce is rejected by the driver.
+# Kouja volumes are single-pod: PVCs should request accessModes:
+# [ReadWriteOncePod]. The driver still accepts the legacy SINGLE_NODE_WRITER
+# capability required for CSI sidecar compatibility, while enforcing one pod
+# per volume.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:

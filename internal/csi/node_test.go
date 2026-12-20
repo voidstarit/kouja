@@ -328,7 +328,7 @@ func TestNodePublishRejectsSecondPod(t *testing.T) {
 	}
 
 	for _, mode := range []csipb.VolumeCapability_AccessMode_Mode{
-		csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csipb.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
 		csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
 	} {
 		if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(
@@ -336,6 +336,24 @@ func TestNodePublishRejectsSecondPod(t *testing.T) {
 		)); status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("unsupported access mode %s publish = %v", mode, err)
 		}
+	}
+
+	// Kubernetes sidecars still send the legacy SINGLE_NODE_WRITER capability
+	// for ReadWriteOncePod volumes. Accept it without weakening single-pod
+	// exclusivity.
+	legacyVolume := "vol-rwo"
+	legacyFirst := filepath.Join(t.TempDir(), "legacy-first")
+	legacySecond := filepath.Join(t.TempDir(), "legacy-second")
+	legacyMode := csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(
+		legacyVolume, legacyFirst, legacyMode,
+	)); err != nil {
+		t.Fatalf("legacy-mode publish: %v", err)
+	}
+	if _, err := node.NodePublishVolume(context.Background(), nodePublishRequest(
+		legacyVolume, legacySecond, legacyMode,
+	)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("second legacy-mode publish = %v, want FailedPrecondition", err)
 	}
 
 	// The owning target path survives a node plugin restart, so a new pod is

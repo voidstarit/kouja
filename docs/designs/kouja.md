@@ -666,7 +666,7 @@ The driver name is `kouja.csi.voidstarit.com`. It advertises these capabilities:
 
 * Controller: `CREATE_DELETE_VOLUME`, `PUBLISH_UNPUBLISH_VOLUME`, `EXPAND_VOLUME`, `GET_CAPACITY`. `EXPAND_VOLUME` is enabled only after the grow path passes the integration and CSI conformance suites.
 * Node: `STAGE_UNSTAGE_VOLUME` and `EXPAND_VOLUME`. `GET_VOLUME_STATS` is not advertised.
-* Access mode: `SINGLE_NODE_SINGLE_WRITER` (`ReadWriteOncePod`, one pod) only. `ReadWriteOnce` (`SINGLE_NODE_WRITER`), `RWX`, and multi-node modes are rejected because a kouja volume cannot be shared by two pods.
+* Access modes: `SINGLE_NODE_SINGLE_WRITER` (`ReadWriteOncePod`, one pod) and the legacy `SINGLE_NODE_WRITER` capability required by the CSI spec when `SINGLE_NODE_SINGLE_WRITER` is supported, so older orchestrators and Kubernetes sidecars keep working. Kouja still enforces one pod per volume at the controller and node layers. `RWX`, `SINGLE_NODE_MULTI_WRITER`, `ReadOnlyMany`, and multi-node modes are rejected because a kouja volume cannot be shared by two pods.
 * No snapshots, clones, or volume statistics.
 
 `CreateVolume`:

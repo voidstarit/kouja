@@ -395,36 +395,50 @@ func bddTestControllerExpandStatusCapabilitiesAndIdentity(t testing.TB) {
 func TestControllerAccessModes(t *testing.T) {
 	controller, volume, _, _, _ := newTestController()
 	ctx := context.Background()
-	mount := &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{}}
-	supported := &csipb.VolumeCapability{
-		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER},
-		AccessType: mount,
+	capability := func(mode csipb.VolumeCapability_AccessMode_Mode) *csipb.VolumeCapability {
+		return &csipb.VolumeCapability{
+			AccessMode: &csipb.VolumeCapability_AccessMode{Mode: mode},
+			AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{}},
+		}
 	}
-	validated, err := controller.ValidateVolumeCapabilities(ctx, &csipb.ValidateVolumeCapabilitiesRequest{
-		VolumeId: "v1:host-1:resource-1", VolumeCapabilities: []*csipb.VolumeCapability{supported},
-	})
-	if err != nil || validated.GetConfirmed() == nil {
-		t.Fatalf("ValidateVolumeCapabilities(RWOP) = %#v, %v", validated, err)
+	supportedModes := []csipb.VolumeCapability_AccessMode_Mode{
+		csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
+		csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
 	}
-	if _, err := controller.CreateVolume(ctx, &csipb.CreateVolumeRequest{
-		Name: "vol-rwop", CapacityRange: &csipb.CapacityRange{RequiredBytes: 1 << 20},
-		Parameters:         map[string]string{"vg": "vg1"},
-		VolumeCapabilities: []*csipb.VolumeCapability{supported},
-	}); err != nil {
-		t.Fatalf("CreateVolume(RWOP): %v", err)
+	for _, mode := range supportedModes {
+		supported := capability(mode)
+		validated, err := controller.ValidateVolumeCapabilities(ctx, &csipb.ValidateVolumeCapabilitiesRequest{
+			VolumeId: "v1:host-1:resource-1", VolumeCapabilities: []*csipb.VolumeCapability{supported},
+		})
+		if err != nil || validated.GetConfirmed() == nil {
+			t.Fatalf("ValidateVolumeCapabilities(%s) = %#v, %v", mode, validated, err)
+		}
+		if _, err := controller.CreateVolume(ctx, &csipb.CreateVolumeRequest{
+			Name: "vol-" + mode.String(), CapacityRange: &csipb.CapacityRange{RequiredBytes: 1 << 20},
+			Parameters:         map[string]string{"vg": "vg1"},
+			VolumeCapabilities: []*csipb.VolumeCapability{supported},
+		}); err != nil {
+			t.Fatalf("CreateVolume(%s): %v", mode, err)
+		}
 	}
 
 	volume.volumes = []*koujav1.Volume{{
 		Owner: "owner", VolumeId: "vol-1", ResourceUuid: "resource-1",
 	}}
+	legacy := capability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER)
+	if _, err := controller.ControllerPublishVolume(ctx, &csipb.ControllerPublishVolumeRequest{
+		VolumeId: "v1:host-1:resource-1", NodeId: "node-1",
+		VolumeContext:    map[string]string{"protocol": "iscsi", "initiator": "iqn.test"},
+		VolumeCapability: legacy,
+	}); err != nil {
+		t.Fatalf("ControllerPublishVolume(SINGLE_NODE_WRITER): %v", err)
+	}
+
 	for _, mode := range []csipb.VolumeCapability_AccessMode_Mode{
-		csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csipb.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
 		csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
 	} {
-		unsupported := &csipb.VolumeCapability{
-			AccessMode: &csipb.VolumeCapability_AccessMode{Mode: mode},
-			AccessType: mount,
-		}
+		unsupported := capability(mode)
 		validated, err := controller.ValidateVolumeCapabilities(ctx, &csipb.ValidateVolumeCapabilitiesRequest{
 			VolumeId: "v1:host-1:resource-1", VolumeCapabilities: []*csipb.VolumeCapability{unsupported},
 		})
@@ -447,15 +461,25 @@ func TestControllerAccessModes(t *testing.T) {
 		}
 	}
 
+	validated, err := controller.ValidateVolumeCapabilities(ctx, &csipb.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "v1:host-1:resource-1",
+		VolumeCapabilities: []*csipb.VolumeCapability{
+			capability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER),
+			legacy,
+		},
+	})
+	if err != nil || validated.GetConfirmed() == nil {
+		t.Fatalf("mixed ValidateVolumeCapabilities = %#v, %v", validated, err)
+	}
 	validated, err = controller.ValidateVolumeCapabilities(ctx, &csipb.ValidateVolumeCapabilitiesRequest{
 		VolumeId: "v1:host-1:resource-1",
-		VolumeCapabilities: []*csipb.VolumeCapability{supported, {
-			AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
-			AccessType: mount,
-		}},
+		VolumeCapabilities: []*csipb.VolumeCapability{
+			capability(csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			capability(csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+		},
 	})
 	if err != nil || validated.GetConfirmed() != nil {
-		t.Fatalf("mixed ValidateVolumeCapabilities = %#v, %v", validated, err)
+		t.Fatalf("mixed unsupported ValidateVolumeCapabilities = %#v, %v", validated, err)
 	}
 
 	controller.attachments = fakeAttachmentLookup{id: "attachment-1", otherNode: "node-2"}
