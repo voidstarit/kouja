@@ -54,6 +54,8 @@ func (manager *Manager) runUnexport(ctx context.Context, request Request, reques
 
 	now := manager.now()
 	operation := manager.operationFor(request, volume.ResourceUUID, requestHash, string(request.Intent), now, existing)
+	finishOperation := manager.trackOperation(operation.ID)
+	defer finishOperation()
 	volume.State = "unexporting"
 	volume.LastOperationID = operation.ID
 	volume.UpdatedAt = now

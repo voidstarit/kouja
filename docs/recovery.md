@@ -155,6 +155,17 @@ database write for its terminal state. Subsequent retries with the same
 `request_id` therefore receive the recorded failure instead of
 `OPERATION_IN_PROGRESS` forever.
 
+The periodic reconciler also runs a storage-side-effect-free consistency
+audit for operation rows. It considers a `running` row stale only when its
+deadline has passed and this process is not executing it. Under the per-volume lock it
+rechecks the row, marks it `needs_attention`, writes an audit row, logs a
+warning, and increments `kouja_stale_operations_recovered_total`. If the row is
+still the volume's latest operation and the volume is in a transitional state
+(`creating`, `exporting`, `unexporting`, `resizing`, or `deleting`), the volume
+is marked `failed` with `OPERATION_NEEDS_ATTENTION`. It never retries an
+operation, changes an export, or deletes an LV or target. Live operations are
+protected by an in-process active-operation registry and the per-volume lock.
+
 ## CSI node and controller restarts
 
 The agent rebuilds targets from SQLite on start. The CSI node plugin persists

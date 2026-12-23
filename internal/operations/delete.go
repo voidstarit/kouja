@@ -54,6 +54,8 @@ func (manager *Manager) runDelete(ctx context.Context, request Request, requestH
 
 	now := manager.now()
 	operation := manager.operationFor(request, volume.ResourceUUID, requestHash, string(request.Intent), now, existing)
+	finishOperation := manager.trackOperation(operation.ID)
+	defer finishOperation()
 	volume.State = "deleting"
 	volume.LastOperationID = operation.ID
 	volume.UpdatedAt = now

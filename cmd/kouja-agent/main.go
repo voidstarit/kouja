@@ -286,7 +286,8 @@ func run() error {
 	reconciler := agent.NewReconciler(store, lvmBackend, exporters,
 		time.Duration(cfg.State.ReconcileIntervalSeconds)*time.Second,
 		agent.WithReconcilerCredentials(credentials),
-		agent.WithReconcilerHealth(health))
+		agent.WithReconcilerHealth(health),
+		agent.WithReconcilerOperationAuditor(manager))
 
 	if err := manager.Resume(ctx); err != nil {
 		return fail(fmt.Errorf("startup operation recovery: %w", err))

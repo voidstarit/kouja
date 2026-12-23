@@ -88,4 +88,7 @@ var _ = Describe("unit tests", func() {
 	It("TestLockWaitHonorsCancellation", func() {
 		bddTestLockWaitHonorsCancellation(GinkgoTB())
 	})
+	It("TestAuditStaleOperations", func() {
+		bddTestAuditStaleOperations(GinkgoTB())
+	})
 })

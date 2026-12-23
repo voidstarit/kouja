@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,8 @@ type Manager struct {
 	opts        Options
 	volumeLocks *lockTable
 	vgLocks     *lockTable
+	activeMu    sync.Mutex
+	active      map[string]int
 }
 
 func New(store *state.Store, lvmBackend lvm.Backend, iscsi, nvmet target.Exporter, creds credential.Manager, opts Options) *Manager {
@@ -53,6 +56,7 @@ func New(store *state.Store, lvmBackend lvm.Backend, iscsi, nvmet target.Exporte
 		opts:        opts,
 		volumeLocks: newLockTable(),
 		vgLocks:     newLockTable(),
+		active:      make(map[string]int),
 	}
 }
 
@@ -227,35 +231,7 @@ func (manager *Manager) Resume(ctx context.Context) error {
 		}
 		now := manager.now()
 		for _, operation := range operations {
-			operation.State = "needs_attention"
-			operation.LastErrorCode = "OPERATION_NEEDS_ATTENTION"
-			operation.LastErrorRetryable = false
-			operation.UpdatedAt = now
-			if err := tx.PutOperation(operation); err != nil {
-				return err
-			}
-			volume, volumeErr := tx.GetVolume(operation.Owner, operation.VolumeID)
-			if volumeErr == nil {
-				volume.State = "failed"
-				volume.ErrorCode = "OPERATION_NEEDS_ATTENTION"
-				volume.LastOperationID = operation.ID
-				volume.UpdatedAt = now
-				if err := tx.PutVolume(volume); err != nil {
-					return err
-				}
-			} else if !errors.Is(volumeErr, state.ErrNotFound) {
-				return volumeErr
-			}
-			if err := tx.PutAudit(state.Audit{
-				Timestamp:   now,
-				Caller:      operation.Owner,
-				OperationID: operation.ID,
-				RequestID:   operation.RequestID,
-				VolumeID:    operation.VolumeID,
-				Action:      operation.Action,
-				Result:      "needs_attention",
-				ErrorCode:   "OPERATION_NEEDS_ATTENTION",
-			}); err != nil {
+			if _, err := markStaleOperation(tx, operation, now, false, false); err != nil {
 				return err
 			}
 		}

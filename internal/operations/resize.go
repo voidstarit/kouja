@@ -50,6 +50,8 @@ func (manager *Manager) runResize(ctx context.Context, request Request, requestH
 
 	now := manager.now()
 	operation := manager.operationFor(request, volume.ResourceUUID, requestHash, string(request.Intent), now, existing)
+	finishOperation := manager.trackOperation(operation.ID)
+	defer finishOperation()
 	previousState := volume.State
 	volume.State = "resizing"
 	volume.LastOperationID = operation.ID

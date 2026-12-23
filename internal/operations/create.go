@@ -60,6 +60,8 @@ func (manager *Manager) runCreate(ctx context.Context, request Request, intent C
 
 	now := manager.now()
 	operation := manager.operationFor(request, intent.ResourceUUID, requestHash, string(request.Intent), now, existing)
+	finishOperation := manager.trackOperation(operation.ID)
+	defer finishOperation()
 	if !found {
 		volume = state.Volume{
 			Owner:              request.Owner,
@@ -151,6 +153,8 @@ func (manager *Manager) runExport(ctx context.Context, request Request, intent E
 	}
 	now := manager.now()
 	operation := manager.operationFor(request, volume.ResourceUUID, requestHash, string(request.Intent), now, existing)
+	finishOperation := manager.trackOperation(operation.ID)
+	defer finishOperation()
 	volume.State = "exporting"
 	volume.LastOperationID = operation.ID
 	volume.UpdatedAt = now
