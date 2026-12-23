@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/voidstarit/kouja/internal/lvm"
+	"github.com/voidstarit/kouja/internal/operations"
 	"github.com/voidstarit/kouja/internal/state"
 	"github.com/voidstarit/kouja/internal/target"
 )
@@ -110,5 +111,32 @@ func bddTestReconcileWritesObservationsAndDrift(t testing.TB) {
 	if volume.State != "drift" || !containsString(volume.DriftReasons, "lv_absent") ||
 		!containsString(volume.DriftReasons, "target_absent") || !containsString(volume.DriftReasons, "acl_absent") {
 		t.Fatalf("volume = %#v", volume)
+	}
+}
+
+type fakeReconcilerAuditor struct {
+	result operations.StaleOperationAudit
+	err    error
+	calls  int
+}
+
+func (auditor *fakeReconcilerAuditor) AuditStaleOperations(context.Context) (operations.StaleOperationAudit, error) {
+	auditor.calls++
+	return auditor.result, auditor.err
+}
+
+func bddTestReconcilerRunsOperationAuditor(t testing.TB) {
+	auditor := &fakeReconcilerAuditor{result: operations.StaleOperationAudit{
+		Recovered: []operations.StaleOperation{{ID: "op-1", Owner: "owner", VolumeID: "vol", Action: "create"}},
+	}}
+	reconciler := NewReconciler(nil, &fakeLVM{}, nil, time.Minute, WithReconcilerOperationAuditor(auditor))
+	reconciler.auditOperationsAndLog(context.Background())
+	if auditor.calls != 1 {
+		t.Fatalf("auditor calls = %d, want 1", auditor.calls)
+	}
+	auditor.err = context.Canceled
+	reconciler.auditOperationsAndLog(context.Background())
+	if auditor.calls != 2 {
+		t.Fatalf("auditor calls after canceled pass = %d, want 2", auditor.calls)
 	}
 }

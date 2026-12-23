@@ -12,6 +12,7 @@ import (
 	"github.com/voidstarit/kouja/internal/auth"
 	"github.com/voidstarit/kouja/internal/credential"
 	"github.com/voidstarit/kouja/internal/lvm"
+	"github.com/voidstarit/kouja/internal/observability"
 	"github.com/voidstarit/kouja/internal/state"
 	"github.com/voidstarit/kouja/internal/target"
 )
@@ -1182,4 +1183,106 @@ func bddTestLockWaitHonorsCancellation(t testing.TB) {
 		t.Fatalf("Lock after canceled waiter: %v", err)
 	}
 	unlockAgain()
+}
+
+func bddTestAuditStaleOperations(t testing.TB) {
+	manager, _, _, _, store := newTestManager(t)
+	metrics := observability.New()
+	manager.opts.Metrics = metrics
+	now := manager.now()
+	owner := "spiffe://kouja/caller/test"
+
+	insertRunning := func(t testing.TB, tx state.Tx, id, volumeID, lastOperationID, volumeState string, deadline time.Time) {
+		t.Helper()
+		operation := state.Operation{
+			ID: id, Owner: owner, VolumeID: volumeID, ResourceUUID: "resource-" + volumeID,
+			Action: string(ActionCreate), RequestHash: "hash-" + id, IntentJSON: "{}",
+			State: "running", Attempt: 1, MaxAttempts: 1, DeadlineAt: deadline,
+			CreatedAt: now, UpdatedAt: now,
+		}
+		volume := state.Volume{
+			Owner: owner, VolumeID: volumeID, ResourceUUID: operation.ResourceUUID,
+			LVName: "kouja-" + operation.ResourceUUID, VGName: "vg1",
+			RequestedSizeBytes: 64 << 20, State: volumeState, LastOperationID: lastOperationID,
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := tx.PutOperation(operation); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutVolume(volume); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Transact(context.Background(), func(tx state.Tx) error {
+		insertRunning(t, tx, "stale-op", "vol-stale", "stale-op", "creating", now.Add(-time.Minute))
+		insertRunning(t, tx, "fresh-op", "vol-fresh", "fresh-op", "creating", now.Add(time.Minute))
+		insertRunning(t, tx, "active-op", "vol-active", "active-op", "creating", now.Add(-time.Minute))
+		insertRunning(t, tx, "old-op", "vol-old", "newer-op", "creating", now.Add(-time.Minute))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	finishActive := manager.trackOperation("active-op")
+	defer finishActive()
+	result, err := manager.AuditStaleOperations(context.Background())
+	if err != nil {
+		t.Fatalf("AuditStaleOperations: %v", err)
+	}
+	if len(result.Recovered) != 2 {
+		t.Fatalf("recovered = %#v, want stale-op and old-op", result.Recovered)
+	}
+	for _, recovered := range result.Recovered {
+		if recovered.ID == "active-op" || recovered.ID == "fresh-op" {
+			t.Fatalf("unexpected recovered operation: %#v", recovered)
+		}
+	}
+	getOp := func(id string) state.Operation {
+		t.Helper()
+		var operation state.Operation
+		if err := store.Transact(context.Background(), func(tx state.Tx) error {
+			value, err := tx.GetOperationByID(id)
+			operation = value
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return operation
+	}
+	if operation := getOp("stale-op"); operation.State != "needs_attention" || operation.LastErrorCode != "OPERATION_NEEDS_ATTENTION" {
+		t.Fatalf("stale operation = %#v", operation)
+	}
+	if operation := getOp("fresh-op"); operation.State != "running" {
+		t.Fatalf("fresh operation = %#v", operation)
+	}
+	if operation := getOp("active-op"); operation.State != "running" {
+		t.Fatalf("active operation = %#v", operation)
+	}
+	if operation := getOp("old-op"); operation.State != "needs_attention" {
+		t.Fatalf("old operation = %#v", operation)
+	}
+	volume, err := getVolume(t, store, owner, "vol-stale")
+	if err != nil || volume.State != "failed" || volume.ErrorCode != "OPERATION_NEEDS_ATTENTION" {
+		t.Fatalf("stale volume = %#v, %v", volume, err)
+	}
+	volume, err = getVolume(t, store, owner, "vol-old")
+	if err != nil || volume.State != "creating" || volume.LastOperationID != "newer-op" || volume.ErrorCode != "" {
+		t.Fatalf("volume with newer operation = %#v, %v", volume, err)
+	}
+	counters, _ := metrics.Snapshot()
+	if counters["kouja_stale_operations_recovered_total"] != 2 {
+		t.Fatalf("recovered counter = %#v", counters)
+	}
+
+	finishActive()
+	result, err = manager.AuditStaleOperations(context.Background())
+	if err != nil {
+		t.Fatalf("second AuditStaleOperations: %v", err)
+	}
+	if len(result.Recovered) != 1 || result.Recovered[0].ID != "active-op" {
+		t.Fatalf("second recovered = %#v, want active-op", result.Recovered)
+	}
+	if operation := getOp("active-op"); operation.State != "needs_attention" {
+		t.Fatalf("released active operation = %#v", operation)
+	}
 }

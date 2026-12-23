@@ -69,6 +69,9 @@ var _ = Describe("unit tests", func() {
 	It("TestReconcileWritesObservationsAndDrift", func() {
 		bddTestReconcileWritesObservationsAndDrift(GinkgoTB())
 	})
+	It("TestReconcilerRunsOperationAuditor", func() {
+		bddTestReconcilerRunsOperationAuditor(GinkgoTB())
+	})
 	It("TestServerServesGRPCAndHTTPOnOneTLSListener", func() {
 		bddTestServerServesGRPCAndHTTPOnOneTLSListener(GinkgoTB())
 	})

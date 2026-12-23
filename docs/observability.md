@@ -86,6 +86,7 @@ The legacy metrics registry also exposes the reconciliation summary:
 | `kouja_exports` | Exports recorded as `exported` |
 | `kouja_targets` | Exports whose target is observed present |
 | `kouja_drift_volumes` | Volumes in `drift` after reconciliation |
+| `kouja_stale_operations_recovered_total` | Counter of expired, inactive `running` operations moved to `needs_attention` by the periodic operation audit |
 
 `GET /readyz` returns the same counts as JSON plus `startup_complete`,
 `degraded`, and a human-readable `reason`. Alert on

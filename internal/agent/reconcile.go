@@ -8,18 +8,24 @@ import (
 
 	"github.com/voidstarit/kouja/internal/credential"
 	"github.com/voidstarit/kouja/internal/lvm"
+	"github.com/voidstarit/kouja/internal/operations"
 	"github.com/voidstarit/kouja/internal/state"
 	"github.com/voidstarit/kouja/internal/target"
 )
 
 type Reconciler struct {
-	store       *state.Store
-	lvm         lvm.Backend
-	exporters   map[string]target.Exporter
-	credentials credential.Manager
-	health      *HealthMonitor
-	interval    time.Duration
-	now         func() time.Time
+	store            *state.Store
+	lvm              lvm.Backend
+	exporters        map[string]target.Exporter
+	credentials      credential.Manager
+	health           *HealthMonitor
+	operationAuditor OperationAuditor
+	interval         time.Duration
+	now              func() time.Time
+}
+
+type OperationAuditor interface {
+	AuditStaleOperations(context.Context) (operations.StaleOperationAudit, error)
 }
 
 type ReconcilerOption func(*Reconciler)
@@ -37,6 +43,15 @@ func WithReconcilerCredentials(credentials credential.Manager) ReconcilerOption 
 func WithReconcilerHealth(health *HealthMonitor) ReconcilerOption {
 	return func(reconciler *Reconciler) {
 		reconciler.health = health
+	}
+}
+
+// WithReconcilerOperationAuditor enables the periodic stale-operation audit.
+// The audit only marks expired, inactive operation rows needs_attention; it
+// never retries operations or deletes volume/target state.
+func WithReconcilerOperationAuditor(auditor OperationAuditor) ReconcilerOption {
+	return func(reconciler *Reconciler) {
+		reconciler.operationAuditor = auditor
 	}
 }
 
@@ -64,6 +79,7 @@ func (reconciler *Reconciler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			reconciler.auditOperationsAndLog(ctx)
 			reconciler.reconcileAndLog(ctx)
 			if repaired := reconciler.repairAndLog(ctx); repaired > 0 {
 				// Refresh observations so the readiness snapshot and status
@@ -71,6 +87,22 @@ func (reconciler *Reconciler) Run(ctx context.Context) {
 				reconciler.reconcileAndLog(ctx)
 			}
 		}
+	}
+}
+
+func (reconciler *Reconciler) auditOperationsAndLog(ctx context.Context) {
+	if reconciler.operationAuditor == nil {
+		return
+	}
+	result, err := reconciler.operationAuditor.AuditStaleOperations(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("operation audit failed", "error", err)
+		return
+	}
+	for _, operation := range result.Recovered {
+		slog.Warn("stale operation marked needs_attention",
+			"operation_id", operation.ID, "owner", operation.Owner,
+			"volume_id", operation.VolumeID, "action", operation.Action)
 	}
 }
 
