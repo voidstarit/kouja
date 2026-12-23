@@ -178,7 +178,10 @@ func (manager *Manager) runExport(ctx context.Context, request Request, intent E
 }
 
 func (manager *Manager) guardCreateCapacity(ctx context.Context, intent CreateIntent) error {
-	unlock := manager.vgLocks.Lock(intent.VG)
+	unlock, err := manager.vgLocks.Lock(ctx, intent.VG)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if err := manager.lvm.Eligibility(ctx, intent.VG); err != nil {
 		if errors.Is(err, lvm.ErrNotFound) {
@@ -202,7 +205,10 @@ func (manager *Manager) ensureLV(ctx context.Context, volume state.Volume) (lvm.
 	} else if !errors.Is(err, lvm.ErrNotFound) {
 		return lvm.LV{}, err
 	}
-	unlock := manager.vgLocks.Lock(volume.VGName)
+	unlock, err := manager.vgLocks.Lock(ctx, volume.VGName)
+	if err != nil {
+		return lvm.LV{}, err
+	}
 	defer unlock()
 	capacity, err := manager.lvm.Capacity(ctx, volume.VGName)
 	if err != nil {

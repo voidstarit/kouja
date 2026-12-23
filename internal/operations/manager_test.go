@@ -28,6 +28,7 @@ type fakeLVM struct {
 	createErr   error
 	removeErr   error
 	createCalls int
+	createHook  func(context.Context) error
 }
 
 func newFakeLVM() *fakeLVM {
@@ -46,10 +47,15 @@ func newFakeLVM() *fakeLVM {
 
 func lvKey(vg, lv string) string { return vg + "/" + lv }
 
-func (backend *fakeLVM) Create(_ context.Context, vg, lvName string, bytes int64, tags map[string]string) (lvm.LV, error) {
+func (backend *fakeLVM) Create(ctx context.Context, vg, lvName string, bytes int64, tags map[string]string) (lvm.LV, error) {
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
 	backend.createCalls++
+	if backend.createHook != nil {
+		if err := backend.createHook(ctx); err != nil {
+			return lvm.LV{}, err
+		}
+	}
 	if backend.createErr != nil {
 		return lvm.LV{}, backend.createErr
 	}
@@ -998,4 +1004,182 @@ func bddTestDeleteAndUnexportSurviveRecoverableTargetDrift(t testing.TB) {
 	if _, err := getVolume(t, store, create.Owner, "vol1"); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("volume remains after delete: %v", err)
 	}
+}
+
+func bddTestCanceledRequestIsJournaled(t testing.TB) {
+	manager, lvmBackend, _, _, store := newTestManager(t)
+	started := make(chan struct{})
+	lvmBackend.createHook = func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	request := createRequest(t, "vol-cancel", "resource-cancel", 64<<20, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := manager.Run(ctx, request)
+		done <- err
+	}()
+	<-started
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run after cancel = %v, want context.Canceled", err)
+	}
+	operation, err := getOperation(t, store, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation.State != "failed" || operation.LastErrorCode != "DEADLINE_EXCEEDED" {
+		t.Fatalf("canceled operation = %#v", operation)
+	}
+	volume, err := getVolume(t, store, request.Owner, "vol-cancel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if volume.State != "failed" || volume.ErrorCode != "DEADLINE_EXCEEDED" {
+		t.Fatalf("canceled volume = %#v", volume)
+	}
+	lvmBackend.createHook = nil
+	result, err := manager.Retry(context.Background(), request.Owner, "vol-cancel")
+	if err != nil {
+		t.Fatalf("Retry after canceled request: %v", err)
+	}
+	if result.Volume.State != "available" {
+		t.Fatalf("retried volume = %#v", result.Volume)
+	}
+}
+
+func bddTestCanceledRequestSuccessIsJournaled(t testing.TB) {
+	manager, lvmBackend, _, _, store := newTestManager(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	lvmBackend.createHook = func(context.Context) error {
+		cancel()
+		return nil
+	}
+	request := createRequest(t, "vol-cancel-success", "resource-cancel-success", 64<<20, false)
+	result, err := manager.Run(ctx, request)
+	if err != nil {
+		t.Fatalf("Run after side effect and cancel: %v", err)
+	}
+	if result.Volume.State != "available" {
+		t.Fatalf("result volume = %#v", result.Volume)
+	}
+	operation, err := getOperation(t, store, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation.State != "succeeded" {
+		t.Fatalf("successful operation after cancel = %#v", operation)
+	}
+	volume, err := getVolume(t, store, request.Owner, "vol-cancel-success")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if volume.State != "available" {
+		t.Fatalf("stored volume after cancel = %#v", volume)
+	}
+}
+
+func bddTestResumeMarksStaleRunningOperations(t testing.TB) {
+	manager, _, _, _, store := newTestManager(t)
+	request := createRequest(t, "vol-stale", "resource-stale", 64<<20, false)
+	now := manager.now()
+	operation := state.Operation{
+		ID:            "stale-operation",
+		Owner:         request.Owner,
+		VolumeID:      request.VolumeID,
+		ResourceUUID:  "resource-stale",
+		Action:        string(ActionCreate),
+		RequestHash:   mustHash(request),
+		IntentJSON:    string(request.Intent),
+		State:         "running",
+		Attempt:       1,
+		MaxAttempts:   1,
+		DeadlineAt:    now.Add(time.Minute),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		LastErrorCode: "",
+	}
+	volume := state.Volume{
+		Owner:              request.Owner,
+		VolumeID:           request.VolumeID,
+		ResourceUUID:       "resource-stale",
+		LVName:             "kouja-resource-stale",
+		VGName:             "vg1",
+		RequestedSizeBytes: 64 << 20,
+		State:              "creating",
+		LastOperationID:    operation.ID,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := store.Transact(context.Background(), func(tx state.Tx) error {
+		if err := tx.PutOperation(operation); err != nil {
+			return err
+		}
+		return tx.PutVolume(volume)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Resume(context.Background()); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	operation, err := getOperation(t, store, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation.State != "needs_attention" || operation.LastErrorCode != "OPERATION_NEEDS_ATTENTION" || operation.LastErrorRetryable {
+		t.Fatalf("resumed operation = %#v", operation)
+	}
+	volume, err = getVolume(t, store, request.Owner, request.VolumeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if volume.State != "failed" || volume.ErrorCode != "OPERATION_NEEDS_ATTENTION" {
+		t.Fatalf("resumed volume = %#v", volume)
+	}
+	if _, err := manager.Run(context.Background(), request); err == nil {
+		t.Fatal("replay of stale running operation succeeded")
+	} else {
+		var operationError *OperationError
+		if !errors.As(err, &operationError) || operationError.Code != "OPERATION_NEEDS_ATTENTION" || operationError.Retryable {
+			t.Fatalf("replay error = %#v", err)
+		}
+	}
+	result, err := manager.Retry(context.Background(), request.Owner, request.VolumeID)
+	if err != nil {
+		t.Fatalf("Retry after Resume: %v", err)
+	}
+	if result.Volume.State != "available" {
+		t.Fatalf("retried volume = %#v", result.Volume)
+	}
+}
+
+func bddTestLockWaitHonorsCancellation(t testing.TB) {
+	table := newLockTable()
+	unlock, err := table.Lock(context.Background(), "key")
+	if err != nil {
+		t.Fatalf("initial Lock: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := table.Lock(ctx, "key")
+		waitErr <- err
+	}()
+	cancel()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting Lock = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiting Lock ignored context cancellation")
+	}
+	unlock()
+	unlockAgain, err := table.Lock(context.Background(), "key")
+	if err != nil {
+		t.Fatalf("Lock after canceled waiter: %v", err)
+	}
+	unlockAgain()
 }

@@ -76,4 +76,16 @@ var _ = Describe("unit tests", func() {
 	It("TestResizeExportFailure", func() {
 		bddTestResizeExportFailure(GinkgoTB())
 	})
+	It("TestCanceledRequestIsJournaled", func() {
+		bddTestCanceledRequestIsJournaled(GinkgoTB())
+	})
+	It("TestCanceledRequestSuccessIsJournaled", func() {
+		bddTestCanceledRequestSuccessIsJournaled(GinkgoTB())
+	})
+	It("TestResumeMarksStaleRunningOperations", func() {
+		bddTestResumeMarksStaleRunningOperations(GinkgoTB())
+	})
+	It("TestLockWaitHonorsCancellation", func() {
+		bddTestLockWaitHonorsCancellation(GinkgoTB())
+	})
 })

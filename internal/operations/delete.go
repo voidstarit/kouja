@@ -85,7 +85,9 @@ func (manager *Manager) runDelete(ctx context.Context, request Request, requestH
 	if sizeBytes == 0 {
 		sizeBytes = volume.RequestedSizeBytes
 	}
-	err = manager.store.Transact(ctx, func(tx state.Tx) error {
+	persistCtx, cancelPersist := durableContext(ctx)
+	defer cancelPersist()
+	err = manager.store.Transact(persistCtx, func(tx state.Tx) error {
 		if err := tx.PutTombstone(state.Tombstone{
 			Owner:           volume.Owner,
 			VolumeID:        volume.VolumeID,
