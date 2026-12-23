@@ -18,7 +18,10 @@ import (
 	"github.com/voidstarit/kouja/internal/target"
 )
 
-const defaultTotalTimeout = 5 * time.Minute
+const (
+	defaultTotalTimeout = 5 * time.Minute
+	journalTimeout      = 10 * time.Second
+)
 
 type Manager struct {
 	store       *state.Store
@@ -126,7 +129,10 @@ func (manager *Manager) Run(ctx context.Context, request Request) (Result, error
 		return result, nil
 	}
 
-	unlock := manager.volumeLocks.Lock(volumeKey)
+	unlock, err := manager.volumeLocks.Lock(ctx, volumeKey)
+	if err != nil {
+		return Result{}, err
+	}
 	defer unlock()
 
 	if result, found, err := manager.lookupOperation(ctx, request, requestHash); found || err != nil {
@@ -153,10 +159,16 @@ func (manager *Manager) Run(ctx context.Context, request Request) (Result, error
 // Retry re-arms the latest failed or needs-attention operation for a volume and
 // executes its recorded intent under the volume lock.
 func (manager *Manager) Retry(ctx context.Context, owner, volumeID string) (Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if owner == "" || volumeID == "" {
 		return Result{}, guardError("INVALID_ARGUMENT", fmt.Errorf("%w: owner and volume_id are required", ErrInvalidRequest))
 	}
-	unlock := manager.volumeLocks.Lock(owner + "\x00" + volumeID)
+	unlock, err := manager.volumeLocks.Lock(ctx, owner+"\x00"+volumeID)
+	if err != nil {
+		return Result{}, err
+	}
 	defer unlock()
 	var operation state.Operation
 	found := false
@@ -198,16 +210,67 @@ func (manager *Manager) Retry(ctx context.Context, owner, volumeID string) (Resu
 }
 
 // Resume is intentionally conservative: it does not replay side effects
-// blindly. The agent startup path marks stale running rows for administrator
-// review; the normal Run path is idempotent for new requests.
+// blindly. Any operation still marked running at startup belongs to a previous
+// process, so it is moved to needs_attention along with its volume. The normal
+// Run path remains idempotent for new requests and an administrator can retry
+// the operation after checking the observed state.
 func (manager *Manager) Resume(ctx context.Context) error {
 	if manager.store == nil {
 		return fmt.Errorf("%w: store is required", ErrInvalidRequest)
 	}
-	return manager.store.Transact(ctx, func(tx state.Tx) error {
-		_, err := tx.ListRunningOperations()
-		return err
+	persistCtx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+	defer cancel()
+	return manager.store.Transact(persistCtx, func(tx state.Tx) error {
+		operations, err := tx.ListRunningOperations()
+		if err != nil {
+			return err
+		}
+		now := manager.now()
+		for _, operation := range operations {
+			operation.State = "needs_attention"
+			operation.LastErrorCode = "OPERATION_NEEDS_ATTENTION"
+			operation.LastErrorRetryable = false
+			operation.UpdatedAt = now
+			if err := tx.PutOperation(operation); err != nil {
+				return err
+			}
+			volume, volumeErr := tx.GetVolume(operation.Owner, operation.VolumeID)
+			if volumeErr == nil {
+				volume.State = "failed"
+				volume.ErrorCode = "OPERATION_NEEDS_ATTENTION"
+				volume.LastOperationID = operation.ID
+				volume.UpdatedAt = now
+				if err := tx.PutVolume(volume); err != nil {
+					return err
+				}
+			} else if !errors.Is(volumeErr, state.ErrNotFound) {
+				return volumeErr
+			}
+			if err := tx.PutAudit(state.Audit{
+				Timestamp:   now,
+				Caller:      operation.Owner,
+				OperationID: operation.ID,
+				RequestID:   operation.RequestID,
+				VolumeID:    operation.VolumeID,
+				Action:      operation.Action,
+				Result:      "needs_attention",
+				ErrorCode:   "OPERATION_NEEDS_ATTENTION",
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
+}
+
+// durableContext detaches state writes from the caller's cancellation. Once a
+// mutation has performed an external side effect, failing to journal the
+// terminal state would leave an operation stuck in running forever.
+func durableContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), journalTimeout)
 }
 
 func (manager *Manager) lookupOperation(ctx context.Context, request Request, requestHash string) (Result, bool, error) {
@@ -413,7 +476,9 @@ func (manager *Manager) failOperation(ctx context.Context, operation state.Opera
 	operation.LastErrorCode = code
 	operation.LastErrorRetryable = retryable
 	operation.UpdatedAt = now
-	err := manager.store.Transact(ctx, func(tx state.Tx) error {
+	persistCtx, cancel := durableContext(ctx)
+	defer cancel()
+	err := manager.store.Transact(persistCtx, func(tx state.Tx) error {
 		if volume != nil {
 			volume.State = "failed"
 			volume.ErrorCode = code
@@ -451,7 +516,9 @@ func (manager *Manager) succeedOperation(ctx context.Context, operation state.Op
 	volume.LastOperationID = operation.ID
 	volume.ErrorCode = ""
 	volume.UpdatedAt = now
-	err := manager.store.Transact(ctx, func(tx state.Tx) error {
+	persistCtx, cancel := durableContext(ctx)
+	defer cancel()
+	err := manager.store.Transact(persistCtx, func(tx state.Tx) error {
 		if err := tx.PutVolume(volume); err != nil {
 			return err
 		}

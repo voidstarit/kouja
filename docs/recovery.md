@@ -132,6 +132,29 @@ Use the admin `ResolveDrift` actions only after reading the observed state:
 Do not use a mark action to hide a missing LV or an initiator mismatch. Those
 need an operator decision about the data and the consumer.
 
+## Interrupted and stale operations
+
+If the agent process exits or restarts while an operation is running, the
+operation row cannot remain `running` after the new process starts. On startup
+the agent marks every stale `running` operation `needs_attention` and its
+volume `failed` with `OPERATION_NEEDS_ATTENTION`. The restart does not replay
+partial side effects blindly.
+
+Inspect the volume with `GetVolume`, confirm the LV, target, and export state,
+then use the admin API with the admin certificate:
+
+- `ResolveDrift` action `RETRY` re-arms the recorded operation when the observed
+  state is safe to continue (for example, a create whose LV exists but was never
+  exported).
+- A `MARK_*` action records the intended state when the partially applied
+  operation should not be replayed.
+
+Caller cancellation and step timeouts are also journaled as `failed`, not left
+`running`: an operation that performed a side effect uses a short detached
+database write for its terminal state. Subsequent retries with the same
+`request_id` therefore receive the recorded failure instead of
+`OPERATION_IN_PROGRESS` forever.
+
 ## CSI node and controller restarts
 
 The agent rebuilds targets from SQLite on start. The CSI node plugin persists

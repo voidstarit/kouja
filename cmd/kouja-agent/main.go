@@ -288,6 +288,10 @@ func run() error {
 		agent.WithReconcilerCredentials(credentials),
 		agent.WithReconcilerHealth(health))
 
+	if err := manager.Resume(ctx); err != nil {
+		return fail(fmt.Errorf("startup operation recovery: %w", err))
+	}
+
 	logger.Info("agent listening", "address", cfg.Listen.Address, "host_uuid", hostUUID)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve() }()
