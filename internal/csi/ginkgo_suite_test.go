@@ -73,4 +73,10 @@ var _ = Describe("unit tests", func() {
 	It("TestKubernetesPlacementLifecycle", func() {
 		bddTestKubernetesPlacementLifecycle(GinkgoTB())
 	})
+	It("TestOrphanCleanup", func() {
+		bddTestOrphanCleanup(GinkgoTB())
+	})
+	It("TestKubernetesCleanupSnapshot", func() {
+		bddTestKubernetesCleanupSnapshot(GinkgoTB())
+	})
 })

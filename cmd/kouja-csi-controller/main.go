@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/voidstarit/kouja/internal/csi"
@@ -18,14 +19,16 @@ import (
 
 func main() {
 	var (
-		endpoint   = flag.String("endpoint", "unix:///csi/csi.sock", "CSI Unix socket endpoint")
-		hosts      = flag.String("hosts", "127.0.0.1:9443", "comma-separated kouja agent gRPC endpoints")
-		srvRecord  = flag.String("srv-record", "", "optional SRV record that replaces --hosts with discovered agent endpoints")
-		certFile   = flag.String("tls-cert", "/etc/kouja/tls/tls.crt", "client certificate")
-		keyFile    = flag.String("tls-key", "/etc/kouja/tls/tls.key", "client private key")
-		caFile     = flag.String("tls-ca", "/etc/kouja/tls/ca.crt", "server CA bundle")
-		driverName = flag.String("driver-name", csi.DriverName, "CSI driver name")
-		kubeconfig = flag.String("kubeconfig", "", "optional kubeconfig; in-cluster config is used when empty")
+		endpoint        = flag.String("endpoint", "unix:///csi/csi.sock", "CSI Unix socket endpoint")
+		hosts           = flag.String("hosts", "127.0.0.1:9443", "comma-separated kouja agent gRPC endpoints")
+		srvRecord       = flag.String("srv-record", "", "optional SRV record that replaces --hosts with discovered agent endpoints")
+		certFile        = flag.String("tls-cert", "/etc/kouja/tls/tls.crt", "client certificate")
+		keyFile         = flag.String("tls-key", "/etc/kouja/tls/tls.key", "client private key")
+		caFile          = flag.String("tls-ca", "/etc/kouja/tls/ca.crt", "server CA bundle")
+		driverName      = flag.String("driver-name", csi.DriverName, "CSI driver name")
+		kubeconfig      = flag.String("kubeconfig", "", "optional kubeconfig; in-cluster config is used when empty")
+		cleanupInterval = flag.Duration("cleanup-interval", 5*time.Minute, "periodic orphan volume cleanup interval; 0 disables cleanup")
+		cleanupGrace    = flag.Duration("cleanup-grace", 10*time.Minute, "minimum age before unreferenced kouja volumes and placements are released")
 	)
 	flag.Parse()
 	tlsConfig, err := csi.LoadTLSConfig(*certFile, *keyFile, *caFile)
@@ -45,9 +48,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer controller.Close()
+	cleanupInventoryReady := false
 	if lookup, lookupErr := csi.NewKubernetesAttachmentLookup(*kubeconfig); lookupErr == nil {
 		controller.SetAttachmentLookup(lookup)
 		controller.SetPolicyLookup(lookup)
+		controller.SetCleanupInventory(lookup)
+		cleanupInventoryReady = true
 	} else {
 		log.Printf("CSI attachment generation lookup unavailable: %v", lookupErr)
 	}
@@ -55,6 +61,9 @@ func main() {
 		controller.SetPlacement(placement)
 	} else {
 		log.Printf("CSI placement records unavailable: %v", placementErr)
+	}
+	if *cleanupInterval > 0 && !cleanupInventoryReady {
+		log.Printf("CSI periodic orphan cleanup disabled: Kubernetes client unavailable")
 	}
 	socket, err := socketPath(*endpoint)
 	if err != nil {
@@ -76,6 +85,9 @@ func main() {
 		<-ctx.Done()
 		server.GracefulStop()
 	}()
+	if *cleanupInterval > 0 && cleanupInventoryReady {
+		go controller.RunCleanup(ctx, *cleanupInterval, *cleanupGrace)
+	}
 	log.Printf("kouja CSI controller listening on %s", socket)
 	if err := server.Serve(listener); err != nil {
 		log.Fatal(err)
