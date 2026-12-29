@@ -56,9 +56,12 @@ logs a warning and falls back to the legacy static selection path.
 used for placement and attachment lookup; set `--cleanup-interval=0` to
 disable it.
 
-The pass snapshots PersistentVolumes and PersistentVolumeClaims, then lists
-only the volumes owned by this controller client on every configured kouja
-host. PVC existence is the authoritative liveness check: a volume is kept
+The pass snapshots PersistentVolumes and PersistentVolumeClaims, then asks
+each configured kouja host for its caller identity with `GetInfo` and lists
+volumes. Only volumes whose `owner` equals this controller client's
+`caller_owner` are ever deleted; volumes created by Rookery or another kouja
+client are left untouched even if an agent returns them. PVC existence is the
+authoritative liveness check: a volume is kept
 whenever its PV points to an existing PVC, and placement records are also
 matched against live PVC UIDs. A node being NotReady, a pod crashing, a missing
 or terminating VolumeAttachment, or a PV reclaim policy does not make a volume

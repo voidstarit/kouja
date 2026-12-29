@@ -213,16 +213,25 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 			errs = append(errs, ctx.Err())
 			return report, errors.Join(errs...)
 		}
-		hostUUID := host.uuid
+		info, infoErr := host.volume.GetInfo(ctx, &koujav1.GetInfoRequest{})
+		if infoErr != nil {
+			errs = append(errs, fmt.Errorf("csi: read host info for cleanup: %w", infoErr))
+			continue
+		}
+		hostUUID := info.GetHostUuid()
 		if hostUUID == "" {
-			if refreshErr := host.refresh(ctx); refreshErr != nil {
-				errs = append(errs, fmt.Errorf("csi: refresh host for cleanup: %w", refreshErr))
-				continue
-			}
 			hostUUID = host.uuid
 		}
 		if hostUUID == "" {
 			errs = append(errs, errors.New("csi: host UUID is unavailable for cleanup"))
+			continue
+		}
+		callerOwner := info.GetCallerOwner()
+		if callerOwner == "" {
+			// Without a caller owner we cannot prove which volumes belong to
+			// this controller, so never delete anything on this host.
+			errs = append(errs, fmt.Errorf("csi: caller owner is unavailable for cleanup on host %s", hostUUID))
+			scans[hostUUID] = &hostScan{}
 			continue
 		}
 		volumes, listErr := listHostVolumes(ctx, host)
@@ -242,6 +251,11 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 		}
 		scans[hostUUID] = scan
 		for _, volume := range volumes {
+			if volume.GetOwner() != callerOwner {
+				// Volumes owned by another kouja client are out of scope even
+				// if a host or older agent returns them from ListVolumes.
+				continue
+			}
 			handle := FormatVolumeHandle(hostUUID, volume.GetResourceUuid())
 			if _, inUse := snapshot.InUseHandles[handle]; inUse {
 				continue

@@ -48,6 +48,7 @@ func (client *fakeVolumeClient) GetInfo(context.Context, *koujav1.GetInfoRequest
 	}
 	return &koujav1.GetInfoResponse{
 		HostUuid: "host-1", Ready: true,
+		CallerRole: "controller", CallerOwner: "spiffe://kouja/controller/test",
 		Protocols: []koujav1.Protocol{koujav1.Protocol_PROTOCOL_ISCSI, koujav1.Protocol_PROTOCOL_NVME_TCP},
 	}, nil
 }

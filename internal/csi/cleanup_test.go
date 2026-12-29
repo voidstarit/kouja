@@ -28,6 +28,8 @@ func (inventory fakeClusterInventory) Snapshot(context.Context) (ClusterSnapshot
 }
 
 func bddTestOrphanCleanup(t testing.TB) {
+	const owner = "spiffe://kouja/controller/test"
+	const otherOwner = "spiffe://kouja/caller/other"
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	oldTime := now.Add(-time.Hour)
 	freshTime := now.Add(-time.Minute)
@@ -45,10 +47,11 @@ func bddTestOrphanCleanup(t testing.TB) {
 		},
 	}}
 	volume.volumes = []*koujav1.Volume{
-		{VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto},
-		{VolumeId: "vol-fresh", ResourceUuid: "resource-fresh", CreatedAt: freshProto, UpdatedAt: freshProto},
-		{VolumeId: "vol-keep", ResourceUuid: "resource-keep", CreatedAt: oldProto, UpdatedAt: oldProto},
-		{VolumeId: "vol-pvc-only", ResourceUuid: "resource-pvc-only", CreatedAt: oldProto, UpdatedAt: oldProto},
+		{Owner: owner, VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto},
+		{Owner: owner, VolumeId: "vol-fresh", ResourceUuid: "resource-fresh", CreatedAt: freshProto, UpdatedAt: freshProto},
+		{Owner: owner, VolumeId: "vol-keep", ResourceUuid: "resource-keep", CreatedAt: oldProto, UpdatedAt: oldProto},
+		{Owner: owner, VolumeId: "vol-pvc-only", ResourceUuid: "resource-pvc-only", CreatedAt: oldProto, UpdatedAt: oldProto},
+		{Owner: otherOwner, VolumeId: "vol-other-client", ResourceUuid: "resource-other-client", CreatedAt: oldProto, UpdatedAt: oldProto},
 	}
 	placement.records = map[string]PlacementRecord{
 		"p-old": {
@@ -107,7 +110,7 @@ func bddTestOrphanCleanup(t testing.TB) {
 	controller2.now = func() time.Time { return now }
 	controller2.inventory = fakeClusterInventory{}
 	volume2.volumes = []*koujav1.Volume{{
-		VolumeId: "vol-fail", ResourceUuid: "resource-fail", CreatedAt: oldProto, UpdatedAt: oldProto,
+		Owner: owner, VolumeId: "vol-fail", ResourceUuid: "resource-fail", CreatedAt: oldProto, UpdatedAt: oldProto,
 	}}
 	placement2.records = map[string]PlacementRecord{
 		"p-fail": {
@@ -139,7 +142,7 @@ func bddTestOrphanCleanup(t testing.TB) {
 	controller3.now = func() time.Time { return now }
 	controller3.inventory = fakeClusterInventory{err: errors.New("API down")}
 	volume3.volumes = []*koujav1.Volume{{
-		VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto,
+		Owner: owner, VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto,
 	}}
 	placement3.records = map[string]PlacementRecord{
 		"p-old": {Key: "p-old", HostUUID: "host-1", VolumeID: "vol-old", ResourceUUID: "resource-old", UpdatedAt: oldTime},
@@ -155,6 +158,23 @@ func bddTestOrphanCleanup(t testing.TB) {
 	controller4.inventory = nil
 	if _, err := controller4.CleanupOnce(context.Background(), 0); err == nil {
 		t.Fatal("missing inventory did not fail cleanup")
+	}
+
+	// Missing caller identity must leave storage untouched.
+	controller5, volume5, _, _, _ := newTestController()
+	volume5.info = &koujav1.GetInfoResponse{
+		HostUuid: "host-1", Ready: true,
+		Protocols: []koujav1.Protocol{koujav1.Protocol_PROTOCOL_ISCSI},
+	}
+	controller5.inventory = fakeClusterInventory{}
+	volume5.volumes = []*koujav1.Volume{{
+		Owner: owner, VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto,
+	}}
+	if _, err := controller5.CleanupOnce(context.Background(), 0); err == nil {
+		t.Fatal("missing caller owner did not fail cleanup")
+	}
+	if len(volume5.deleteRequests) != 0 {
+		t.Fatalf("missing caller owner deleted volume: %#v", volume5.deleteRequests)
 	}
 }
 
