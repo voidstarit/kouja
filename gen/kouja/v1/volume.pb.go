@@ -1779,8 +1779,7 @@ const file_kouja_v1_volume_proto_rawDesc = "" +
 	"\fcapabilities\x18\a \x03(\tR\fcapabilities\x12\x1f\n" +
 	"\vcaller_role\x18\b \x01(\tR\n" +
 	"callerRole\x12!\n" +
-	"\fcaller_owner\x18\t \x01(\tR\vcallerOwner2\xe7\n" +
-	"\n" +
+	"\fcaller_owner\x18\t \x01(\tR\vcallerOwner2\xcd\v\n" +
 	"\rVolumeService\x12e\n" +
 	"\fCreateVolume\x12\x1d.kouja.v1.CreateVolumeRequest\x1a\x1e.kouja.v1.CreateVolumeResponse\"\x16\x82\xd3\xe4\x93\x02\x10:\x01*\"\v/v1/volumes\x12x\n" +
 	"\fExportVolume\x12\x1d.kouja.v1.ExportVolumeRequest\x1a\x1e.kouja.v1.ExportVolumeResponse\")\x82\xd3\xe4\x93\x02#:\x01*\"\x1e/v1/volumes/{volume_id}:export\x12\x80\x01\n" +
@@ -1788,7 +1787,8 @@ const file_kouja_v1_volume_proto_rawDesc = "" +
 	"\fResizeVolume\x12\x1d.kouja.v1.ResizeVolumeRequest\x1a\x1e.kouja.v1.ResizeVolumeResponse\")\x82\xd3\xe4\x93\x02#:\x01*\"\x1e/v1/volumes/{volume_id}:resize\x12n\n" +
 	"\fDeleteVolume\x12\x1d.kouja.v1.DeleteVolumeRequest\x1a\x1e.kouja.v1.DeleteVolumeResponse\"\x1f\x82\xd3\xe4\x93\x02\x19*\x17/v1/volumes/{volume_id}\x12e\n" +
 	"\tGetVolume\x12\x1a.kouja.v1.GetVolumeRequest\x1a\x1b.kouja.v1.GetVolumeResponse\"\x1f\x82\xd3\xe4\x93\x02\x19\x12\x17/v1/volumes/{volume_id}\x12_\n" +
-	"\vListVolumes\x12\x1c.kouja.v1.ListVolumesRequest\x1a\x1d.kouja.v1.ListVolumesResponse\"\x13\x82\xd3\xe4\x93\x02\r\x12\v/v1/volumes\x12|\n" +
+	"\vListVolumes\x12\x1c.kouja.v1.ListVolumesRequest\x1a\x1d.kouja.v1.ListVolumesResponse\"\x13\x82\xd3\xe4\x93\x02\r\x12\v/v1/volumes\x12d\n" +
+	"\rListMyVolumes\x12\x1c.kouja.v1.ListVolumesRequest\x1a\x1d.kouja.v1.ListVolumesResponse\"\x16\x82\xd3\xe4\x93\x02\x10\x12\x0e/v1/my-volumes\x12|\n" +
 	"\rGetCredential\x12\x1e.kouja.v1.GetCredentialRequest\x1a\x1f.kouja.v1.GetCredentialResponse\"*\x82\xd3\xe4\x93\x02$\x12\"/v1/volumes/{volume_id}/credential\x12\x8f\x01\n" +
 	"\x10RotateCredential\x12!.kouja.v1.RotateCredentialRequest\x1a\".kouja.v1.RotateCredentialResponse\"4\x82\xd3\xe4\x93\x02.:\x01*\")/v1/volumes/{volume_id}:rotate-credential\x12`\n" +
 	"\vGetCapacity\x12\x1c.kouja.v1.GetCapacityRequest\x1a\x1d.kouja.v1.GetCapacityResponse\"\x14\x82\xd3\xe4\x93\x02\x0e\x12\f/v1/capacity\x12|\n" +
@@ -1871,25 +1871,27 @@ var file_kouja_v1_volume_proto_depIdxs = []int32{
 	8,  // 24: kouja.v1.VolumeService.DeleteVolume:input_type -> kouja.v1.DeleteVolumeRequest
 	10, // 25: kouja.v1.VolumeService.GetVolume:input_type -> kouja.v1.GetVolumeRequest
 	12, // 26: kouja.v1.VolumeService.ListVolumes:input_type -> kouja.v1.ListVolumesRequest
-	14, // 27: kouja.v1.VolumeService.GetCredential:input_type -> kouja.v1.GetCredentialRequest
-	16, // 28: kouja.v1.VolumeService.RotateCredential:input_type -> kouja.v1.RotateCredentialRequest
-	18, // 29: kouja.v1.VolumeService.GetCapacity:input_type -> kouja.v1.GetCapacityRequest
-	20, // 30: kouja.v1.VolumeService.ListStorageClasses:input_type -> kouja.v1.ListStorageClassesRequest
-	23, // 31: kouja.v1.VolumeService.GetInfo:input_type -> kouja.v1.GetInfoRequest
-	1,  // 32: kouja.v1.VolumeService.CreateVolume:output_type -> kouja.v1.CreateVolumeResponse
-	3,  // 33: kouja.v1.VolumeService.ExportVolume:output_type -> kouja.v1.ExportVolumeResponse
-	5,  // 34: kouja.v1.VolumeService.UnexportVolume:output_type -> kouja.v1.UnexportVolumeResponse
-	7,  // 35: kouja.v1.VolumeService.ResizeVolume:output_type -> kouja.v1.ResizeVolumeResponse
-	9,  // 36: kouja.v1.VolumeService.DeleteVolume:output_type -> kouja.v1.DeleteVolumeResponse
-	11, // 37: kouja.v1.VolumeService.GetVolume:output_type -> kouja.v1.GetVolumeResponse
-	13, // 38: kouja.v1.VolumeService.ListVolumes:output_type -> kouja.v1.ListVolumesResponse
-	15, // 39: kouja.v1.VolumeService.GetCredential:output_type -> kouja.v1.GetCredentialResponse
-	17, // 40: kouja.v1.VolumeService.RotateCredential:output_type -> kouja.v1.RotateCredentialResponse
-	19, // 41: kouja.v1.VolumeService.GetCapacity:output_type -> kouja.v1.GetCapacityResponse
-	22, // 42: kouja.v1.VolumeService.ListStorageClasses:output_type -> kouja.v1.ListStorageClassesResponse
-	24, // 43: kouja.v1.VolumeService.GetInfo:output_type -> kouja.v1.GetInfoResponse
-	32, // [32:44] is the sub-list for method output_type
-	20, // [20:32] is the sub-list for method input_type
+	12, // 27: kouja.v1.VolumeService.ListMyVolumes:input_type -> kouja.v1.ListVolumesRequest
+	14, // 28: kouja.v1.VolumeService.GetCredential:input_type -> kouja.v1.GetCredentialRequest
+	16, // 29: kouja.v1.VolumeService.RotateCredential:input_type -> kouja.v1.RotateCredentialRequest
+	18, // 30: kouja.v1.VolumeService.GetCapacity:input_type -> kouja.v1.GetCapacityRequest
+	20, // 31: kouja.v1.VolumeService.ListStorageClasses:input_type -> kouja.v1.ListStorageClassesRequest
+	23, // 32: kouja.v1.VolumeService.GetInfo:input_type -> kouja.v1.GetInfoRequest
+	1,  // 33: kouja.v1.VolumeService.CreateVolume:output_type -> kouja.v1.CreateVolumeResponse
+	3,  // 34: kouja.v1.VolumeService.ExportVolume:output_type -> kouja.v1.ExportVolumeResponse
+	5,  // 35: kouja.v1.VolumeService.UnexportVolume:output_type -> kouja.v1.UnexportVolumeResponse
+	7,  // 36: kouja.v1.VolumeService.ResizeVolume:output_type -> kouja.v1.ResizeVolumeResponse
+	9,  // 37: kouja.v1.VolumeService.DeleteVolume:output_type -> kouja.v1.DeleteVolumeResponse
+	11, // 38: kouja.v1.VolumeService.GetVolume:output_type -> kouja.v1.GetVolumeResponse
+	13, // 39: kouja.v1.VolumeService.ListVolumes:output_type -> kouja.v1.ListVolumesResponse
+	13, // 40: kouja.v1.VolumeService.ListMyVolumes:output_type -> kouja.v1.ListVolumesResponse
+	15, // 41: kouja.v1.VolumeService.GetCredential:output_type -> kouja.v1.GetCredentialResponse
+	17, // 42: kouja.v1.VolumeService.RotateCredential:output_type -> kouja.v1.RotateCredentialResponse
+	19, // 43: kouja.v1.VolumeService.GetCapacity:output_type -> kouja.v1.GetCapacityResponse
+	22, // 44: kouja.v1.VolumeService.ListStorageClasses:output_type -> kouja.v1.ListStorageClassesResponse
+	24, // 45: kouja.v1.VolumeService.GetInfo:output_type -> kouja.v1.GetInfoResponse
+	33, // [33:46] is the sub-list for method output_type
+	20, // [20:33] is the sub-list for method input_type
 	20, // [20:20] is the sub-list for extension type_name
 	20, // [20:20] is the sub-list for extension extendee
 	0,  // [0:20] is the sub-list for field type_name

@@ -17,6 +17,7 @@ type gatewayVolumeService struct {
 	koujav1.UnimplementedVolumeServiceServer
 	created    *koujav1.CreateVolumeRequest
 	list       *koujav1.ListVolumesRequest
+	myVolumes  *koujav1.ListVolumesRequest
 	deleted    *koujav1.DeleteVolumeRequest
 	credential *koujav1.GetCredentialRequest
 }
@@ -28,6 +29,11 @@ func (service *gatewayVolumeService) CreateVolume(_ context.Context, request *ko
 
 func (service *gatewayVolumeService) ListVolumes(_ context.Context, request *koujav1.ListVolumesRequest) (*koujav1.ListVolumesResponse, error) {
 	service.list = request
+	return &koujav1.ListVolumesResponse{}, nil
+}
+
+func (service *gatewayVolumeService) ListMyVolumes(_ context.Context, request *koujav1.ListVolumesRequest) (*koujav1.ListVolumesResponse, error) {
+	service.myVolumes = request
 	return &koujav1.ListVolumesResponse{}, nil
 }
 
@@ -83,6 +89,12 @@ func bddTestHTTPClientGatewayCompatibility(t testing.TB) {
 	}
 	if service.list.GetPageSize() != 10 || service.list.GetPageToken() != "next" {
 		t.Fatalf("ListVolumes request = %#v", service.list)
+	}
+	if _, err := client.ListMyVolumes(context.Background(), &koujav1.ListVolumesRequest{PageSize: 5, PageToken: "mine"}); err != nil {
+		t.Fatalf("ListMyVolumes: %v", err)
+	}
+	if service.myVolumes.GetPageSize() != 5 || service.myVolumes.GetPageToken() != "mine" {
+		t.Fatalf("ListMyVolumes request = %#v", service.myVolumes)
 	}
 	if _, err := client.DeleteVolume(context.Background(), &koujav1.DeleteVolumeRequest{VolumeId: "vol-1", Force: true, RequestId: "req-1"}); err != nil {
 		t.Fatalf("DeleteVolume: %v", err)

@@ -92,6 +92,14 @@ func bddTestHTTPClientCoverage(t testing.TB) {
 			},
 		},
 		{
+			name: "ListMyVolumes", method: http.MethodGet, path: "/v1/my-volumes",
+			query: url.Values{"pageSize": {"10"}, "pageToken": {"next"}},
+			invoke: func(ctx context.Context, client *HTTP) error {
+				_, err := client.ListMyVolumes(ctx, &koujav1.ListVolumesRequest{PageSize: 10, PageToken: "next"})
+				return err
+			},
+		},
+		{
 			name: "GetCredential", method: http.MethodGet, path: "/v1/volumes/vol-1/credential",
 			query: url.Values{"owner": {"alice"}},
 			invoke: func(ctx context.Context, client *HTTP) error {

@@ -32,6 +32,8 @@ Implemented:
   the volume and the publish context carries only the endpoint and volume
   identity. The node plugin authenticates with its own certificate and fetches
   the CHAP secret or NVMe PSK through `GetCredential`.
+* Periodic orphan cleanup that releases kouja volumes no longer referenced by
+  the cluster and deletes leftover placement records.
 
 ## Placement and discovery
 
@@ -46,6 +48,40 @@ otherwise it uses the comma-separated `--hosts` list. The CRD and controller
 RBAC are in `deploy/kubernetes/crd-koujavolumeplacement.yaml` and
 `deploy/kubernetes/csi/kouja-csi.yaml`. If the CRD is absent, the controller
 logs a warning and falls back to the legacy static selection path.
+
+## Periodic orphan cleanup
+
+`kouja-csi-controller` runs an orphan cleanup pass at startup and every
+`--cleanup-interval` (default `5m`). The pass requires the Kubernetes client
+used for placement and attachment lookup; set `--cleanup-interval=0` to
+disable it.
+
+The pass snapshots PersistentVolumes and PersistentVolumeClaims, then asks
+each configured kouja host for its caller identity with `GetInfo` and lists
+the caller's own volumes with `ListMyVolumes` (falling back to `ListVolumes`
+for older agents). Only volumes whose `owner` equals this controller client's
+`caller_owner` are ever deleted; volumes created by Rookery or another kouja
+client are left untouched even if an agent returns them. PVC existence is the
+authoritative liveness check: a volume is kept
+whenever its PV points to an existing PVC, and placement records are also
+matched against live PVC UIDs. A node being NotReady, a pod crashing, a missing
+or terminating VolumeAttachment, or a PV reclaim policy does not make a volume
+eligible. A kouja volume is deleted only after its corresponding PVC is gone
+from the cluster.
+
+Unreferenced volumes older than `--cleanup-grace` (default `10m`, based on the
+volume and placement timestamps) are force-deleted through the agent. The
+force path removes a stale iSCSI/NVMe session, target, LV, credential, and
+grant even when the old node or pod never completed detach. Errors are logged
+and retried on the next interval.
+
+Placement cleanup removes `KoujaVolumePlacement` objects older than the grace
+period once the backing host has been scanned and the volume no longer exists
+or no live PVC matches it. Placement records whose host is unreachable or no
+longer configured are kept because the backing volume cannot be confirmed
+absent. Volumes reported as `drift` still require the admin drift resolution
+flow before the agent accepts deletion; cleanup logs the error and retries
+later.
 
 ## Per-node grants
 
@@ -280,6 +316,8 @@ response includes the backing VG, availability, and current capacity.
 --tls-ca=/etc/kouja/tls/ca.crt
 --driver-name=kouja.csi.voidstarit.com
 --kubeconfig=              # optional; in-cluster configuration is used by default
+--cleanup-interval=5m      # periodic orphan cleanup; 0 disables
+--cleanup-grace=10m        # minimum age before orphan volumes/placements are released
 ```
 
 `--hosts` may contain one or more agent endpoints. The controller calls

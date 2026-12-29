@@ -42,6 +42,7 @@ type PlacementRecord struct {
 	IdempotencyKey string
 	Phase          string
 	Error          string
+	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
 

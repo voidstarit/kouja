@@ -543,6 +543,7 @@ The in-project CSI driver name is `kouja.csi.voidstarit.com`. It provides:
 - static host lists or DNS SRV discovery;
 - per-node credential grants;
 - online expansion with the external-resizer;
+- periodic cleanup of unreferenced kouja volumes and leftover placement records;
 - `nodeFailurePolicy: wait` or `force` for node failures.
 
 ### Build the CSI images

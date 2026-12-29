@@ -361,6 +361,20 @@ func (service *VolumeService) ListVolumes(ctx context.Context, request *koujav1.
 	if identity.Role == auth.RoleAdmin {
 		owner = ""
 	}
+	return service.listVolumes(ctx, owner, request)
+}
+
+// ListMyVolumes always scopes the listing to the caller's own owner identity,
+// including when the caller holds the admin role.
+func (service *VolumeService) ListMyVolumes(ctx context.Context, request *koujav1.ListVolumesRequest) (*koujav1.ListVolumesResponse, error) {
+	identity, err := requireIdentity(ctx, auth.RoleCaller, auth.RoleController, auth.RoleAdmin)
+	if err != nil {
+		return nil, statusError(err)
+	}
+	return service.listVolumes(ctx, identity.Owner, request)
+}
+
+func (service *VolumeService) listVolumes(ctx context.Context, owner string, request *koujav1.ListVolumesRequest) (*koujav1.ListVolumesResponse, error) {
 	limit := int(request.GetPageSize())
 	if limit <= 0 {
 		limit = 50

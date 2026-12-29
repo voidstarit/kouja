@@ -15,27 +15,28 @@ import (
 type fakeVolumeClient struct {
 	koujav1.VolumeServiceClient
 
-	info         *koujav1.GetInfoResponse
-	capacity     *koujav1.GetCapacityResponse
-	volumes      []*koujav1.Volume
-	createFn     func(*koujav1.CreateVolumeRequest) (*koujav1.CreateVolumeResponse, error)
-	exportFn     func(*koujav1.ExportVolumeRequest) (*koujav1.ExportVolumeResponse, error)
-	resizeFn     func(*koujav1.ResizeVolumeRequest) (*koujav1.ResizeVolumeResponse, error)
-	unexportFn   func(*koujav1.UnexportVolumeRequest) (*koujav1.UnexportVolumeResponse, error)
-	deleteFn     func(*koujav1.DeleteVolumeRequest) (*koujav1.DeleteVolumeResponse, error)
-	credential   string
-	infoErr      error
-	createErr    error
-	exportErr    error
-	deleteErr    error
-	listErr      error
-	capacityErr  error
-	resizeErr    error
-	unexportErr  error
-	lastCreate   *koujav1.CreateVolumeRequest
-	lastExport   *koujav1.ExportVolumeRequest
-	lastUnexport *koujav1.UnexportVolumeRequest
-	lastDelete   *koujav1.DeleteVolumeRequest
+	info           *koujav1.GetInfoResponse
+	capacity       *koujav1.GetCapacityResponse
+	volumes        []*koujav1.Volume
+	createFn       func(*koujav1.CreateVolumeRequest) (*koujav1.CreateVolumeResponse, error)
+	exportFn       func(*koujav1.ExportVolumeRequest) (*koujav1.ExportVolumeResponse, error)
+	resizeFn       func(*koujav1.ResizeVolumeRequest) (*koujav1.ResizeVolumeResponse, error)
+	unexportFn     func(*koujav1.UnexportVolumeRequest) (*koujav1.UnexportVolumeResponse, error)
+	deleteFn       func(*koujav1.DeleteVolumeRequest) (*koujav1.DeleteVolumeResponse, error)
+	credential     string
+	infoErr        error
+	createErr      error
+	exportErr      error
+	deleteErr      error
+	listErr        error
+	capacityErr    error
+	resizeErr      error
+	unexportErr    error
+	lastCreate     *koujav1.CreateVolumeRequest
+	lastExport     *koujav1.ExportVolumeRequest
+	lastUnexport   *koujav1.UnexportVolumeRequest
+	lastDelete     *koujav1.DeleteVolumeRequest
+	deleteRequests []*koujav1.DeleteVolumeRequest
 }
 
 func (client *fakeVolumeClient) GetInfo(context.Context, *koujav1.GetInfoRequest, ...grpc.CallOption) (*koujav1.GetInfoResponse, error) {
@@ -47,6 +48,7 @@ func (client *fakeVolumeClient) GetInfo(context.Context, *koujav1.GetInfoRequest
 	}
 	return &koujav1.GetInfoResponse{
 		HostUuid: "host-1", Ready: true,
+		CallerRole: "controller", CallerOwner: "spiffe://kouja/controller/test",
 		Protocols: []koujav1.Protocol{koujav1.Protocol_PROTOCOL_ISCSI, koujav1.Protocol_PROTOCOL_NVME_TCP},
 	}, nil
 }
@@ -109,6 +111,7 @@ func (client *fakeVolumeClient) DeleteVolume(_ context.Context, request *koujav1
 		return nil, client.deleteErr
 	}
 	client.lastDelete = request
+	client.deleteRequests = append(client.deleteRequests, request)
 	if client.deleteFn != nil {
 		return client.deleteFn(request)
 	}
@@ -119,6 +122,15 @@ func (client *fakeVolumeClient) ListVolumes(context.Context, *koujav1.ListVolume
 	if client.listErr != nil {
 		return nil, client.listErr
 	}
+	return &koujav1.ListVolumesResponse{Volumes: client.volumes}, nil
+}
+
+func (client *fakeVolumeClient) ListMyVolumes(context.Context, *koujav1.ListVolumesRequest, ...grpc.CallOption) (*koujav1.ListVolumesResponse, error) {
+	if client.listErr != nil {
+		return nil, client.listErr
+	}
+	// Deliberately return all volumes so cleanup tests also prove the
+	// controller-side owner check protects volumes created by other clients.
 	return &koujav1.ListVolumesResponse{Volumes: client.volumes}, nil
 }
 

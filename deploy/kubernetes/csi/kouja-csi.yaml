@@ -44,9 +44,6 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
   - apiGroups: ["kouja.io"]
     resources: ["koujavolumeplacements", "koujavolumeplacements/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -211,6 +208,8 @@ spec:
             - --tls-cert=/etc/kouja/tls/tls.crt
             - --tls-key=/etc/kouja/tls/tls.key
             - --tls-ca=/etc/kouja/tls/ca.crt
+            - --cleanup-interval=5m
+            - --cleanup-grace=10m
           volumeMounts:
             - name: socket-dir
               mountPath: /csi

@@ -973,6 +973,21 @@ func (client *HTTP) ListVolumes(ctx context.Context, request *pb.ListVolumesRequ
 	return response, nil
 }
 
+// ListMyVolumes calls the VolumeService RPC.
+func (client *HTTP) ListMyVolumes(ctx context.Context, request *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
+	if request == nil {
+		request = &pb.ListVolumesRequest{}
+	}
+	query := url.Values{}
+	addInt32(query, "pageSize", request.GetPageSize())
+	addString(query, "pageToken", request.GetPageToken())
+	response := &pb.ListVolumesResponse{}
+	if err := client.do(ctx, http.MethodGet, "/v1/my-volumes", query, nil, response); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
 // GetCredential calls the VolumeService RPC.
 func (client *HTTP) GetCredential(ctx context.Context, request *pb.GetCredentialRequest) (*pb.GetCredentialResponse, error) {
 	if request == nil {

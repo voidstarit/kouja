@@ -34,13 +34,15 @@ type Controller struct {
 	attachments AttachmentLookup
 	policies    PolicyLookup
 	placement   Placement
+	inventory   ClusterInventory
+	now         func() time.Time
 }
 
 func NewController(endpoints []string, tlsConfig *tls.Config) (*Controller, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("csi: at least one agent endpoint is required")
 	}
-	controller := &Controller{}
+	controller := &Controller{now: func() time.Time { return time.Now().UTC() }}
 	for _, endpoint := range endpoints {
 		host, err := dialHost(strings.TrimSpace(endpoint), tlsConfig)
 		if err != nil {
@@ -62,6 +64,12 @@ func (controller *Controller) SetPolicyLookup(lookup PolicyLookup) {
 
 func (controller *Controller) SetPlacement(placement Placement) {
 	controller.placement = placement
+}
+
+// SetCleanupInventory enables the periodic orphan cleanup pass by providing a
+// snapshot of the Kubernetes objects that still reference kouja volumes.
+func (controller *Controller) SetCleanupInventory(inventory ClusterInventory) {
+	controller.inventory = inventory
 }
 
 func (controller *Controller) Close() {
@@ -701,6 +709,28 @@ func listHostVolumes(ctx context.Context, host *hostClient) ([]*koujav1.Volume, 
 	for {
 		response, err := host.volume.ListVolumes(ctx, &koujav1.ListVolumesRequest{PageSize: 1000, PageToken: pageToken})
 		if err != nil {
+			return nil, err
+		}
+		result = append(result, response.GetVolumes()...)
+		if response.GetNextPageToken() == "" {
+			return result, nil
+		}
+		pageToken = response.GetNextPageToken()
+	}
+}
+
+func listHostMyVolumes(ctx context.Context, host *hostClient) ([]*koujav1.Volume, error) {
+	var result []*koujav1.Volume
+	pageToken := ""
+	for {
+		response, err := host.volume.ListMyVolumes(ctx, &koujav1.ListVolumesRequest{PageSize: 1000, PageToken: pageToken})
+		if err != nil {
+			if status.Code(err) == codes.Unimplemented {
+				// Older agents do not implement ListMyVolumes. The cleanup
+				// pass still verifies each volume owner against GetInfo, so a
+				// fallback to ListVolumes cannot touch another client's data.
+				return listHostVolumes(ctx, host)
+			}
 			return nil, err
 		}
 		result = append(result, response.GetVolumes()...)

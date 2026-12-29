@@ -171,6 +171,7 @@ func placementRecord(object *unstructured.Unstructured) PlacementRecord {
 	record.IdempotencyKey, _, _ = unstructured.NestedString(object.Object, "spec", "idempotencyKey")
 	record.Phase, _, _ = unstructured.NestedString(object.Object, "status", "phase")
 	record.Error, _, _ = unstructured.NestedString(object.Object, "status", "error")
+	record.CreatedAt = object.GetCreationTimestamp().Time
 	if value, _, _ := unstructured.NestedString(object.Object, "status", "updatedAt"); value != "" {
 		record.UpdatedAt, _ = time.Parse(time.RFC3339, value)
 	}
