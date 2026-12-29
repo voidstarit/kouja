@@ -6,22 +6,25 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	koujav1 "github.com/voidstarit/kouja/gen/kouja/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// ClusterSnapshot is the set of kouja CSI volume handles that still belong to
-// a Kubernetes object. A volume handle is in use while a PV, live PVC, pod, or
-// live VolumeAttachment references it, or while a Retain PV deliberately keeps
-// it after its claim is gone.
+// ClusterSnapshot captures the PersistentVolumeClaims that currently exist in
+// the cluster. A kouja volume is kept whenever its PV points to an existing
+// PVC, regardless of node readiness, pod health, attachment state, or PV
+// reclaim policy. InUseHandles is the direct PV-to-PVC match; LivePVCUIDs
+// gives the cleanup pass a second check through placement records when a PV
+// object is temporarily missing.
 type ClusterSnapshot struct {
 	InUseHandles map[string]struct{}
+	LivePVCUIDs  map[string]struct{}
 }
 
 // ClusterInventory builds a snapshot of the Kubernetes references that protect
@@ -44,8 +47,14 @@ type claimKey struct {
 }
 
 // Snapshot implements ClusterInventory for the in-cluster Kubernetes API.
+// Only persistent volume claims are authoritative for volume liveness: a
+// down node or crashed pod still has its PVC object, so its volume is kept
+// until the PVC itself is gone.
 func (lookup *KubernetesAttachmentLookup) Snapshot(ctx context.Context) (ClusterSnapshot, error) {
-	snapshot := ClusterSnapshot{InUseHandles: map[string]struct{}{}}
+	snapshot := ClusterSnapshot{
+		InUseHandles: map[string]struct{}{},
+		LivePVCUIDs:  map[string]struct{}{},
+	}
 	persistentVolumes, err := lookup.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return snapshot, fmt.Errorf("csi: list persistent volumes for cleanup: %w", err)
@@ -54,41 +63,13 @@ func (lookup *KubernetesAttachmentLookup) Snapshot(ctx context.Context) (Cluster
 	if err != nil {
 		return snapshot, fmt.Errorf("csi: list persistent volume claims for cleanup: %w", err)
 	}
-	pods, err := lookup.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return snapshot, fmt.Errorf("csi: list pods for cleanup: %w", err)
-	}
-	attachments, err := lookup.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return snapshot, fmt.Errorf("csi: list volume attachments for cleanup: %w", err)
-	}
 
 	claimsByKey := make(map[claimKey]types.UID, len(claims.Items))
 	for index := range claims.Items {
 		pvc := &claims.Items[index]
 		claimsByKey[claimKey{namespace: pvc.Namespace, name: pvc.Name}] = pvc.UID
-	}
-	podClaims := make(map[claimKey]struct{})
-	for index := range pods.Items {
-		pod := &pods.Items[index]
-		for _, volume := range pod.Spec.Volumes {
-			if volume.PersistentVolumeClaim == nil {
-				continue
-			}
-			podClaims[claimKey{
-				namespace: pod.Namespace,
-				name:      volume.PersistentVolumeClaim.ClaimName,
-			}] = struct{}{}
-		}
-	}
-	attachedPVs := make(map[string]struct{}, len(attachments.Items))
-	for index := range attachments.Items {
-		attachment := &attachments.Items[index]
-		if attachment.DeletionTimestamp != nil || attachment.Spec.Source.PersistentVolumeName == nil {
-			continue
-		}
-		if name := *attachment.Spec.Source.PersistentVolumeName; name != "" {
-			attachedPVs[name] = struct{}{}
+		if pvc.UID != "" {
+			snapshot.LivePVCUIDs[string(pvc.UID)] = struct{}{}
 		}
 	}
 
@@ -98,38 +79,35 @@ func (lookup *KubernetesAttachmentLookup) Snapshot(ctx context.Context) (Cluster
 			continue
 		}
 		handle := pv.Spec.CSI.VolumeHandle
-		if handle == "" {
+		if handle == "" || pv.Spec.ClaimRef == nil {
 			continue
 		}
-		if _, attached := attachedPVs[pv.Name]; attached {
-			snapshot.InUseHandles[handle] = struct{}{}
-			continue
-		}
-		if persistentVolumeInUse(pv, claimsByKey, podClaims) {
+		ref := pv.Spec.ClaimRef
+		uid, exists := claimsByKey[claimKey{namespace: ref.Namespace, name: ref.Name}]
+		if exists && (ref.UID == "" || uid == ref.UID) {
 			snapshot.InUseHandles[handle] = struct{}{}
 		}
 	}
 	return snapshot, nil
 }
 
-func persistentVolumeInUse(pv *corev1.PersistentVolume, claims map[claimKey]types.UID, podClaims map[claimKey]struct{}) bool {
-	if pv.Spec.ClaimRef == nil {
-		// A statically provisioned or not-yet-bound PV still references the
-		// backing volume. Keep it rather than guessing that nobody owns it.
-		return true
+func placementMatchesLivePVC(record PlacementRecord, liveUIDs map[string]struct{}) bool {
+	if len(liveUIDs) == 0 {
+		return false
 	}
-	ref := pv.Spec.ClaimRef
-	key := claimKey{namespace: ref.Namespace, name: ref.Name}
-	if _, used := podClaims[key]; used {
-		return true
+	name := record.CSIVolumeName
+	if name == "" {
+		name = record.Key
 	}
-	if uid, exists := claims[key]; exists && (ref.UID == "" || uid == ref.UID) {
-		return true
+	if name == "" {
+		return false
 	}
-	// Retain keeps the backing volume after the PVC is gone for an operator to
-	// inspect or recover. Only a Delete reclaim policy permits orphan cleanup
-	// after the claim disappears.
-	return pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain
+	for uid := range liveUIDs {
+		if uid != "" && strings.Contains(name, uid) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunCleanup scans for orphaned kouja volumes and placement records at startup
@@ -169,10 +147,12 @@ func (controller *Controller) cleanupAndLog(ctx context.Context, grace time.Dura
 	}
 }
 
-// CleanupOnce removes kouja volumes that are no longer referenced by the
-// cluster and deletes leftover placement records. Volumes are force-deleted
-// after a grace period: an unreferenced volume has no pod, PVC, PV, or live
-// attachment, so a stale iSCSI/NVMe session must not keep the storage reserved.
+// CleanupOnce removes kouja volumes owned by this controller client that no
+// longer have a corresponding PersistentVolumeClaim, then deletes leftover
+// placement records. Node health, pod state, and VolumeAttachment presence are
+// deliberately not used to decide that a volume is gone: while the PVC exists,
+// the volume stays reserved. Volumes are force-deleted after a grace period so
+// a stale iSCSI/NVMe session cannot keep unreferenced storage reserved.
 // Placement records are deleted only after the corresponding host was scanned
 // and no backing volume remains.
 func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Duration) (CleanupReport, error) {
@@ -189,6 +169,9 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 	}
 	if snapshot.InUseHandles == nil {
 		snapshot.InUseHandles = map[string]struct{}{}
+	}
+	if snapshot.LivePVCUIDs == nil {
+		snapshot.LivePVCUIDs = map[string]struct{}{}
 	}
 
 	var (
@@ -263,6 +246,14 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 			if _, inUse := snapshot.InUseHandles[handle]; inUse {
 				continue
 			}
+			if record, ok := byResource[placementResourceKey(hostUUID, volume.GetResourceUuid())]; ok &&
+				placementMatchesLivePVC(record, snapshot.LivePVCUIDs) {
+				continue
+			}
+			if record, ok := byVolumeID[placementVolumeKey(hostUUID, volume.GetVolumeId())]; ok &&
+				placementMatchesLivePVC(record, snapshot.LivePVCUIDs) {
+				continue
+			}
 			if !controller.orphanEligible(volume, hostUUID, grace, byResource, byVolumeID) {
 				report.VolumesSkipped++
 				continue
@@ -283,6 +274,9 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 
 	if controller.placement != nil {
 		for _, record := range placements {
+			if placementMatchesLivePVC(record, snapshot.LivePVCUIDs) {
+				continue
+			}
 			if record.ResourceUUID != "" {
 				handle := FormatVolumeHandle(record.HostUUID, record.ResourceUUID)
 				if _, inUse := snapshot.InUseHandles[handle]; inUse {

@@ -40,11 +40,15 @@ func bddTestOrphanCleanup(t testing.TB) {
 		InUseHandles: map[string]struct{}{
 			"v1:host-1:resource-keep": {},
 		},
+		LivePVCUIDs: map[string]struct{}{
+			"pvc-uid-live": {},
+		},
 	}}
 	volume.volumes = []*koujav1.Volume{
 		{VolumeId: "vol-old", ResourceUuid: "resource-old", CreatedAt: oldProto, UpdatedAt: oldProto},
 		{VolumeId: "vol-fresh", ResourceUuid: "resource-fresh", CreatedAt: freshProto, UpdatedAt: freshProto},
 		{VolumeId: "vol-keep", ResourceUuid: "resource-keep", CreatedAt: oldProto, UpdatedAt: oldProto},
+		{VolumeId: "vol-pvc-only", ResourceUuid: "resource-pvc-only", CreatedAt: oldProto, UpdatedAt: oldProto},
 	}
 	placement.records = map[string]PlacementRecord{
 		"p-old": {
@@ -64,6 +68,11 @@ func bddTestOrphanCleanup(t testing.TB) {
 		},
 		"p-other-host": {
 			Key: "p-other-host", HostUUID: "host-2", VolumeID: "vol-other", UpdatedAt: oldTime,
+		},
+		"pvc-pvc-uid-live": {
+			Key: "pvc-pvc-uid-live", CSIVolumeName: "pvc-pvc-uid-live",
+			HostUUID: "host-1", VolumeID: "vol-pvc-only",
+			ResourceUUID: "resource-pvc-only", UpdatedAt: oldTime,
 		},
 	}
 
@@ -86,7 +95,7 @@ func bddTestOrphanCleanup(t testing.TB) {
 			t.Fatalf("placement %s was not deleted: %#v", key, placement.records)
 		}
 	}
-	for _, key := range []string{"p-keep", "p-fresh", "p-other-host"} {
+	for _, key := range []string{"p-keep", "p-fresh", "p-other-host", "pvc-pvc-uid-live"} {
 		if _, exists := placement.records[key]; !exists {
 			t.Fatalf("placement %s was deleted: %#v", key, placement.records)
 		}
@@ -171,17 +180,19 @@ func bddTestKubernetesCleanupSnapshot(t testing.TB) {
 	ref := func(namespace, name string, uid types.UID) *corev1.ObjectReference {
 		return &corev1.ObjectReference{Namespace: namespace, Name: name, UID: uid}
 	}
-	attachedPVName := "pv-attached"
-	deletingPVName := "pv-detached"
 	deletingAt := metav1.NewTime(now)
+	deletingPVC := pvc("ns", "pvc-deleting", "uid-deleting")
+	deletingPVC.DeletionTimestamp = &deletingAt
+	attachedPVName := "pv-attached"
 	objects := []any{
 		pvc("ns", "pvc-live", "uid-live"),
+		deletingPVC,
 		pv("pv-live", "v1:host-1:live", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-live", "uid-live")),
+		pv("pv-deleting-pvc", "v1:host-1:deleting", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-deleting", "uid-deleting")),
 		pv("pv-retain", "v1:host-1:retain", DriverName, corev1.PersistentVolumeReclaimRetain, ref("ns", "pvc-gone", "uid-gone")),
 		pv("pv-delete", "v1:host-1:delete", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-gone", "uid-gone")),
 		pv("pv-static", "v1:host-1:static", DriverName, corev1.PersistentVolumeReclaimDelete, nil),
 		pv("pv-attached", "v1:host-1:attached", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-gone", "uid-gone")),
-		pv("pv-detached", "v1:host-1:detached", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-gone", "uid-gone")),
 		pv("pv-pod", "v1:host-1:pod", DriverName, corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-missing", "uid-missing")),
 		pv("pv-wrong-driver", "v1:host-1:wrong", "other.csi.example", corev1.PersistentVolumeReclaimDelete, ref("ns", "pvc-gone", "uid-gone")),
 		pvc("ns", "pvc-recreated", "uid-new"),
@@ -199,12 +210,6 @@ func bddTestKubernetesCleanupSnapshot(t testing.TB) {
 			ObjectMeta: metav1.ObjectMeta{Name: "va-live"},
 			Spec: storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{
 				PersistentVolumeName: &attachedPVName,
-			}},
-		},
-		&storagev1.VolumeAttachment{
-			ObjectMeta: metav1.ObjectMeta{Name: "va-deleting", DeletionTimestamp: &deletingAt},
-			Spec: storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{
-				PersistentVolumeName: &deletingPVName,
 			}},
 		},
 	}
@@ -235,10 +240,7 @@ func bddTestKubernetesCleanupSnapshot(t testing.TB) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	wantInUse := []string{
-		"v1:host-1:live", "v1:host-1:retain", "v1:host-1:static",
-		"v1:host-1:attached", "v1:host-1:pod",
-	}
+	wantInUse := []string{"v1:host-1:live", "v1:host-1:deleting"}
 	if len(snapshot.InUseHandles) != len(wantInUse) {
 		t.Fatalf("in-use handles = %#v", snapshot.InUseHandles)
 	}
@@ -248,10 +250,19 @@ func bddTestKubernetesCleanupSnapshot(t testing.TB) {
 		}
 	}
 	for _, handle := range []string{
-		"v1:host-1:delete", "v1:host-1:detached", "v1:host-1:wrong", "v1:host-1:remount",
+		"v1:host-1:retain", "v1:host-1:delete", "v1:host-1:static",
+		"v1:host-1:attached", "v1:host-1:pod", "v1:host-1:wrong", "v1:host-1:remount",
 	} {
 		if _, ok := snapshot.InUseHandles[handle]; ok {
 			t.Fatalf("handle %s should not be in use: %#v", handle, snapshot.InUseHandles)
 		}
+	}
+	for _, uid := range []string{"uid-live", "uid-deleting", "uid-new"} {
+		if _, ok := snapshot.LivePVCUIDs[uid]; !ok {
+			t.Fatalf("PVC UID %s missing from live set %#v", uid, snapshot.LivePVCUIDs)
+		}
+	}
+	if _, ok := snapshot.LivePVCUIDs["uid-gone"]; ok {
+		t.Fatalf("deleted PVC UID is live: %#v", snapshot.LivePVCUIDs)
 	}
 }

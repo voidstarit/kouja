@@ -56,24 +56,24 @@ logs a warning and falls back to the legacy static selection path.
 used for placement and attachment lookup; set `--cleanup-interval=0` to
 disable it.
 
-The pass snapshots PersistentVolumes, PersistentVolumeClaims, Pods, and
-VolumeAttachments, then lists the controller's volumes on every configured
-kouja host. A kouja volume is considered in use while a kouja `PersistentVolume`
-references its handle, the PV's matching PVC or a referencing pod still exists,
-a live `VolumeAttachment` exists, the PV has no claim reference, or the PV uses
-`reclaimPolicy: Retain`. A volume whose claim is gone under `reclaimPolicy:
-Delete` is released.
+The pass snapshots PersistentVolumes and PersistentVolumeClaims, then lists
+only the volumes owned by this controller client on every configured kouja
+host. PVC existence is the authoritative liveness check: a volume is kept
+whenever its PV points to an existing PVC, and placement records are also
+matched against live PVC UIDs. A node being NotReady, a pod crashing, a missing
+or terminating VolumeAttachment, or a PV reclaim policy does not make a volume
+eligible. A kouja volume is deleted only after its corresponding PVC is gone
+from the cluster.
 
 Unreferenced volumes older than `--cleanup-grace` (default `10m`, based on the
 volume and placement timestamps) are force-deleted through the agent. The
 force path removes a stale iSCSI/NVMe session, target, LV, credential, and
-grant even when the old node or pod never completed detach. Kubernetes
-`Retain` PVs are intentionally excluded so retained data is not destroyed.
-Errors are logged and retried on the next interval.
+grant even when the old node or pod never completed detach. Errors are logged
+and retried on the next interval.
 
 Placement cleanup removes `KoujaVolumePlacement` objects older than the grace
 period once the backing host has been scanned and the volume no longer exists
-or no PV references it. Placement records whose host is unreachable or no
+or no live PVC matches it. Placement records whose host is unreachable or no
 longer configured are kept because the backing volume cannot be confirmed
 absent. Volumes reported as `drift` still require the admin drift resolution
 flow before the agent accepts deletion; cleanup logs the error and retries
