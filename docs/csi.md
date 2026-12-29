@@ -58,7 +58,8 @@ disable it.
 
 The pass snapshots PersistentVolumes and PersistentVolumeClaims, then asks
 each configured kouja host for its caller identity with `GetInfo` and lists
-volumes. Only volumes whose `owner` equals this controller client's
+the caller's own volumes with `ListMyVolumes` (falling back to `ListVolumes`
+for older agents). Only volumes whose `owner` equals this controller client's
 `caller_owner` are ever deleted; volumes created by Rookery or another kouja
 client are left untouched even if an agent returns them. PVC existence is the
 authoritative liveness check: a volume is kept

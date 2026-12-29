@@ -234,7 +234,7 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 			scans[hostUUID] = &hostScan{}
 			continue
 		}
-		volumes, listErr := listHostVolumes(ctx, host)
+		volumes, listErr := listHostMyVolumes(ctx, host)
 		if listErr != nil {
 			scans[hostUUID] = &hostScan{}
 			errs = append(errs, fmt.Errorf("csi: list volumes on host %s for cleanup: %w", hostUUID, listErr))
@@ -253,7 +253,8 @@ func (controller *Controller) CleanupOnce(ctx context.Context, grace time.Durati
 		for _, volume := range volumes {
 			if volume.GetOwner() != callerOwner {
 				// Volumes owned by another kouja client are out of scope even
-				// if a host or older agent returns them from ListVolumes.
+				// if a host or older agent returns them from ListVolumes or
+				// ListMyVolumes.
 				continue
 			}
 			handle := FormatVolumeHandle(hostUUID, volume.GetResourceUuid())

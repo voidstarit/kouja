@@ -196,6 +196,11 @@ service VolumeService {
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse) {
     option (google.api.http) = { get: "/v1/volumes" };
   }
+  // ListMyVolumes lists only volumes whose owner matches the caller identity,
+  // including when the caller has the admin role.
+  rpc ListMyVolumes(ListVolumesRequest) returns (ListVolumesResponse) {
+    option (google.api.http) = { get: "/v1/my-volumes" };
+  }
   rpc GetCredential(GetCredentialRequest) returns (GetCredentialResponse) {
     option (google.api.http) = { get: "/v1/volumes/{volume_id}/credential" };
   }

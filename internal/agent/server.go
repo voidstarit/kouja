@@ -271,7 +271,7 @@ func UnaryInterceptor(ctx context.Context, request any, info *grpc.UnaryServerIn
 }
 
 var readOnlyRPCMethods = map[string]struct{}{
-	"GetInfo": {}, "GetCapacity": {}, "GetVolume": {}, "ListVolumes": {},
+	"GetInfo": {}, "GetCapacity": {}, "GetVolume": {}, "ListVolumes": {}, "ListMyVolumes": {},
 	"GetCredential": {}, "ListStorageClasses": {},
 	"ListVGs": {}, "ListOrphans": {}, "ListCertificates": {}, "GetCertificate": {},
 	"ListClasses": {}, "GetClass": {}, "GetVG": {},

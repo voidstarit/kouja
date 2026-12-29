@@ -969,6 +969,44 @@
         ]
       }
     },
+    "/v1/my-volumes": {
+      "get": {
+        "summary": "ListMyVolumes lists only volumes whose owner matches the caller identity,\nincluding when the caller has the admin role.",
+        "operationId": "ListMyVolumes",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ListVolumesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "VolumeService"
+        ]
+      }
+    },
     "/v1/volumes/{volumeId}/credential": {
       "get": {
         "operationId": "GetCredential",

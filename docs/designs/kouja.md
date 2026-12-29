@@ -272,7 +272,7 @@ Admin import validates the LVM LV UUID, size, VG registration, target binding, a
 
 `TransferOwnership` and `AdminDeleteVolume` are admin-only. `ListOrphans` is a read-only admin view of observed `kouja-*` LVs with no live row; `ImportVolume` is the only adoption path. `TransferOwnership` updates the volume, export, observations, grants, credentials, and operations rows and the `kouja.owner` LVM tag in one transaction. These actions are audited and require the caller to acknowledge data loss where applicable.
 
-`ListVolumes` is owner-scoped for callers and controllers. It returns a page of volume summaries with `page_size` (default 50, maximum 100), `page_token`, and `next_page_token`; it does not include initiators or target names. The admin role may request a global listing.
+`ListVolumes` is owner-scoped for callers and controllers. It returns a page of volume summaries with `page_size` (default 50, maximum 100), `page_token`, and `next_page_token`; it does not include initiators or target names. The admin role may request a global listing. `ListMyVolumes` uses the same request and response shape but always returns only volumes owned by the caller, including for the admin role.
 
 Admin request fields: `RegisterVG` and `DeregisterVG` use `vg_name` and `vg_uuid`; `ImportVolume` uses the fields above; `ResolveDrift` uses `volume_id` and `action`; `WipeVolume` and `AdminDeleteVolume` require `acknowledge_data_loss=true`; `TransferOwnership` requires `new_owner`; `GrantCredential` uses `volume_id`, `node_id`, `node_caller_id`, and `expires_at`; `RevokeGrant` uses `volume_id` and `node_id`.
 
@@ -732,6 +732,7 @@ Per-node certificates are issued by the operator's CA through a per-node Secret 
 | `GetInfo`, `GetCapacity` | yes | yes | yes | yes |
 | Volume mutations and reads | owner | owner | no | no |
 | `ListVolumes` | own only | own only | no | global |
+| `ListMyVolumes` | own only | own only | no | own only |
 | `GetCredential` | owner | owner | grant only | no |
 | `GrantCredential`, `RevokeGrant` | no | yes | no | yes |
 | `ListVGs`, `ListOrphans` | no | no | no | yes |
@@ -1525,6 +1526,7 @@ service VolumeService {
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse) { option (google.api.http) = { delete: "/v1/volumes/{volume_id}" }; }
   rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse) { option (google.api.http) = { get: "/v1/volumes/{volume_id}" }; }
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse) { option (google.api.http) = { get: "/v1/volumes" }; }
+  rpc ListMyVolumes(ListVolumesRequest) returns (ListVolumesResponse) { option (google.api.http) = { get: "/v1/my-volumes" }; }
   rpc GetCredential(GetCredentialRequest) returns (GetCredentialResponse) { option (google.api.http) = { get: "/v1/volumes/{volume_id}/credential" }; }
   rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse) { option (google.api.http) = { post: "/v1/volumes/{volume_id}:rotate-credential" body: "*" }; }
   rpc GetCapacity(GetCapacityRequest) returns (GetCapacityResponse) { option (google.api.http) = { get: "/v1/capacity" }; }

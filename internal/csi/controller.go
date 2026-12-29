@@ -714,6 +714,28 @@ func listHostVolumes(ctx context.Context, host *hostClient) ([]*koujav1.Volume, 
 	}
 }
 
+func listHostMyVolumes(ctx context.Context, host *hostClient) ([]*koujav1.Volume, error) {
+	var result []*koujav1.Volume
+	pageToken := ""
+	for {
+		response, err := host.volume.ListMyVolumes(ctx, &koujav1.ListVolumesRequest{PageSize: 1000, PageToken: pageToken})
+		if err != nil {
+			if status.Code(err) == codes.Unimplemented {
+				// Older agents do not implement ListMyVolumes. The cleanup
+				// pass still verifies each volume owner against GetInfo, so a
+				// fallback to ListVolumes cannot touch another client's data.
+				return listHostVolumes(ctx, host)
+			}
+			return nil, err
+		}
+		result = append(result, response.GetVolumes()...)
+		if response.GetNextPageToken() == "" {
+			return result, nil
+		}
+		pageToken = response.GetNextPageToken()
+	}
+}
+
 func protocolValue(protocol string) koujav1.Protocol {
 	switch strings.ToLower(protocol) {
 	case "nvme", "nvme-tcp", "nvme_tcp":

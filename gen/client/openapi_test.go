@@ -58,6 +58,7 @@ func bddTestOpenAPISpec(t testing.TB) {
 		"/v1/admin/volumes/{volumeId}:wipe":            {"post": "WipeVolume"},
 		"/v1/capacity":                                 {"get": "GetCapacity"},
 		"/v1/info":                                     {"get": "GetInfo"},
+		"/v1/my-volumes":                               {"get": "ListMyVolumes"},
 		"/v1/storage-classes":                          {"get": "ListStorageClasses"},
 		"/v1/volumes":                                  {"get": "ListVolumes", "post": "CreateVolume"},
 		"/v1/volumes/{volumeId}":                       {"delete": "DeleteVolume", "get": "GetVolume"},

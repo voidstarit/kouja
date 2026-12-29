@@ -206,6 +206,21 @@ func bddTestListVolumesPaginationAndCapacity(t testing.TB) {
 				return err
 			}
 		}
+		for _, extra := range []struct {
+			owner string
+			id    string
+		}{
+			{"spiffe://kouja/caller/two", "vol-other"},
+			{"spiffe://kouja/admin/root", "vol-admin"},
+		} {
+			if err := tx.PutVolume(state.Volume{
+				Owner: extra.owner, VolumeID: extra.id, ResourceUUID: "resource-" + extra.id,
+				LVName: "lv-" + extra.id, VGName: "vg1", RequestedSizeBytes: 1,
+				ActualSizeBytes: 1, State: "available", CreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -220,6 +235,27 @@ func bddTestListVolumesPaginationAndCapacity(t testing.TB) {
 	}
 	if len(list.Volumes) != 2 || list.NextPageToken != "vol2" {
 		t.Fatalf("list = %#v", list)
+	}
+	mine, err := service.ListMyVolumes(callerContext(owner), &koujav1.ListVolumesRequest{PageSize: 100})
+	if err != nil {
+		t.Fatalf("ListMyVolumes(caller): %v", err)
+	}
+	if len(mine.Volumes) != 3 {
+		t.Fatalf("caller MyVolumes = %#v", mine)
+	}
+	for _, volume := range mine.Volumes {
+		if volume.GetOwner() != owner {
+			t.Fatalf("caller MyVolumes leaked owner %s: %#v", volume.GetOwner(), mine)
+		}
+	}
+	adminCtx := WithIdentity(context.Background(), auth.Identity{Owner: "spiffe://kouja/admin/root", Role: auth.RoleAdmin})
+	all, err := service.ListVolumes(adminCtx, &koujav1.ListVolumesRequest{PageSize: 100})
+	if err != nil || len(all.Volumes) != 5 {
+		t.Fatalf("admin ListVolumes = %#v, %v", all, err)
+	}
+	adminMine, err := service.ListMyVolumes(adminCtx, &koujav1.ListVolumesRequest{PageSize: 100})
+	if err != nil || len(adminMine.Volumes) != 1 || adminMine.Volumes[0].GetOwner() != "spiffe://kouja/admin/root" {
+		t.Fatalf("admin ListMyVolumes = %#v, %v", adminMine, err)
 	}
 	capacity, err := service.GetCapacity(context.Background(), &koujav1.GetCapacityRequest{})
 	if err != nil {

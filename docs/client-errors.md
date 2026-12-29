@@ -66,6 +66,7 @@ Read-only calls are safe to retry:
 - `ListStorageClasses`
 - `GetVolume`
 - `ListVolumes`
+- `ListMyVolumes`
 - `GetCredential`
 - `ListVGs`
 - `ListOrphans`

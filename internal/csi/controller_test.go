@@ -125,6 +125,15 @@ func (client *fakeVolumeClient) ListVolumes(context.Context, *koujav1.ListVolume
 	return &koujav1.ListVolumesResponse{Volumes: client.volumes}, nil
 }
 
+func (client *fakeVolumeClient) ListMyVolumes(context.Context, *koujav1.ListVolumesRequest, ...grpc.CallOption) (*koujav1.ListVolumesResponse, error) {
+	if client.listErr != nil {
+		return nil, client.listErr
+	}
+	// Deliberately return all volumes so cleanup tests also prove the
+	// controller-side owner check protects volumes created by other clients.
+	return &koujav1.ListVolumesResponse{Volumes: client.volumes}, nil
+}
+
 func (client *fakeVolumeClient) GetCredential(context.Context, *koujav1.GetCredentialRequest, ...grpc.CallOption) (*koujav1.GetCredentialResponse, error) {
 	return &koujav1.GetCredentialResponse{Credential: client.credential}, nil
 }
