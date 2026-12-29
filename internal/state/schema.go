@@ -19,8 +19,8 @@ var migrations = map[int][]string{
 			resource_uuid TEXT NOT NULL UNIQUE,
 			lv_name TEXT NOT NULL,
 			vg_name TEXT NOT NULL REFERENCES vgs(name) ON DELETE RESTRICT,
-			requested_size_bytes BIGINT NOT NULL,
-			actual_size_bytes BIGINT,
+			requested_size_bytes INTEGER NOT NULL,
+			actual_size_bytes INTEGER,
 			state TEXT NOT NULL,
 			drift_reasons TEXT,
 			last_operation_id TEXT,
@@ -37,7 +37,7 @@ var migrations = map[int][]string{
 			resource_uuid TEXT NOT NULL,
 			lv_name TEXT NOT NULL,
 			vg_name TEXT NOT NULL,
-			size_bytes BIGINT NOT NULL,
+			size_bytes INTEGER NOT NULL,
 			deleted_at TEXT NOT NULL,
 			last_operation_id TEXT,
 			reason TEXT,
@@ -47,7 +47,7 @@ var migrations = map[int][]string{
 			owner TEXT NOT NULL,
 			volume_id TEXT NOT NULL,
 			lv_present INTEGER NOT NULL,
-			observed_size_bytes BIGINT,
+			observed_size_bytes INTEGER,
 			device_path TEXT,
 			observed_at TEXT NOT NULL,
 			source TEXT NOT NULL,
@@ -175,5 +175,78 @@ var migrations = map[int][]string{
 		)`,
 		`CREATE INDEX certificates_by_not_after ON certificates(not_after)`,
 		`CREATE INDEX certificates_by_revoked_at ON certificates(revoked_at)`,
+	},
+	3: {
+		`ALTER TABLE volumes RENAME TO volumes_v2`,
+		`CREATE TABLE volumes (
+			owner TEXT NOT NULL,
+			volume_id TEXT NOT NULL,
+			resource_uuid TEXT NOT NULL UNIQUE,
+			lv_name TEXT NOT NULL,
+			vg_name TEXT NOT NULL REFERENCES vgs(name) ON DELETE RESTRICT,
+			requested_size_bytes BIGINT NOT NULL,
+			actual_size_bytes BIGINT,
+			state TEXT NOT NULL,
+			drift_reasons TEXT,
+			last_operation_id TEXT,
+			error_code TEXT,
+			legacy_identity TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (owner, volume_id),
+			UNIQUE(vg_name, lv_name)
+		)`,
+		`INSERT INTO volumes (
+			owner, volume_id, resource_uuid, lv_name, vg_name,
+			requested_size_bytes, actual_size_bytes, state, drift_reasons,
+			last_operation_id, error_code, legacy_identity, created_at, updated_at
+		) SELECT
+			owner, volume_id, resource_uuid, lv_name, vg_name,
+			requested_size_bytes, actual_size_bytes, state, drift_reasons,
+			last_operation_id, error_code, legacy_identity, created_at, updated_at
+		FROM volumes_v2`,
+		`DROP TABLE volumes_v2`,
+		`CREATE INDEX volumes_by_owner_state ON volumes(owner, state)`,
+		`ALTER TABLE volume_tombstones RENAME TO volume_tombstones_v2`,
+		`CREATE TABLE volume_tombstones (
+			owner TEXT NOT NULL,
+			volume_id TEXT NOT NULL,
+			resource_uuid TEXT NOT NULL,
+			lv_name TEXT NOT NULL,
+			vg_name TEXT NOT NULL,
+			size_bytes BIGINT NOT NULL,
+			deleted_at TEXT NOT NULL,
+			last_operation_id TEXT,
+			reason TEXT,
+			PRIMARY KEY (owner, volume_id, resource_uuid)
+		)`,
+		`INSERT INTO volume_tombstones (
+			owner, volume_id, resource_uuid, lv_name, vg_name,
+			size_bytes, deleted_at, last_operation_id, reason
+		) SELECT
+			owner, volume_id, resource_uuid, lv_name, vg_name,
+			size_bytes, deleted_at, last_operation_id, reason
+		FROM volume_tombstones_v2`,
+		`DROP TABLE volume_tombstones_v2`,
+		`ALTER TABLE volume_observations RENAME TO volume_observations_v2`,
+		`CREATE TABLE volume_observations (
+			owner TEXT NOT NULL,
+			volume_id TEXT NOT NULL,
+			lv_present INTEGER NOT NULL,
+			observed_size_bytes BIGINT,
+			device_path TEXT,
+			observed_at TEXT NOT NULL,
+			source TEXT NOT NULL,
+			PRIMARY KEY (owner, volume_id),
+			FOREIGN KEY (owner, volume_id) REFERENCES volumes(owner, volume_id) ON DELETE CASCADE
+		)`,
+		`INSERT INTO volume_observations (
+			owner, volume_id, lv_present, observed_size_bytes, device_path,
+			observed_at, source
+		) SELECT
+			owner, volume_id, lv_present, observed_size_bytes, device_path,
+			observed_at, source
+		FROM volume_observations_v2`,
+		`DROP TABLE volume_observations_v2`,
 	},
 }
