@@ -1,70 +1,15 @@
 package state
 
 import (
-	"database/sql"
 	"encoding/base64"
 	"fmt"
 	"strings"
 	"time"
+
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/model"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
 )
-
-const certificateColumns = `serial_number, role, name, issued_by, issuer_serial,
-	request_id, certificate_pem, client_ca_pem, cert_file, key_file,
-	not_before, not_after, created_at, revoked_at, revoked_reason`
-
-func scanCertificate(row rowScanner) (Certificate, error) {
-	var certificate Certificate
-	var requestID, revokedAt, revokedReason sql.NullString
-	var notBefore, notAfter, createdAt string
-	if err := row.Scan(
-		&certificate.SerialNumber,
-		&certificate.Role,
-		&certificate.Name,
-		&certificate.IssuedBy,
-		&certificate.IssuerSerial,
-		&requestID,
-		&certificate.CertificatePEM,
-		&certificate.ClientCAPEM,
-		&certificate.CertFile,
-		&certificate.KeyFile,
-		&notBefore,
-		&notAfter,
-		&createdAt,
-		&revokedAt,
-		&revokedReason,
-	); err != nil {
-		return Certificate{}, notFound(err)
-	}
-	var err error
-	if certificate.RequestID, err = nullableStringPointer(requestID); err != nil {
-		return Certificate{}, err
-	}
-	if certificate.NotBefore, err = parseTime(notBefore); err != nil {
-		return Certificate{}, err
-	}
-	if certificate.NotAfter, err = parseTime(notAfter); err != nil {
-		return Certificate{}, err
-	}
-	if certificate.CreatedAt, err = parseTime(createdAt); err != nil {
-		return Certificate{}, err
-	}
-	if certificate.RevokedAt, err = parseNullableTime(revokedAt); err != nil {
-		return Certificate{}, err
-	}
-	if revokedReason.Valid {
-		certificate.RevokedReason = revokedReason.String
-	}
-	certificate.Revoked = certificate.RevokedAt != nil
-	return certificate, nil
-}
-
-func nullableStringPointer(value sql.NullString) (*string, error) {
-	if !value.Valid {
-		return nil, nil
-	}
-	copied := value.String
-	return &copied, nil
-}
 
 func (tx *sqlTx) PutCertificate(certificate Certificate) error {
 	if certificate.SerialNumber == "" || certificate.Role == "" || certificate.Name == "" ||
@@ -73,78 +18,66 @@ func (tx *sqlTx) PutCertificate(certificate Certificate) error {
 		certificate.NotAfter.IsZero() || certificate.CreatedAt.IsZero() {
 		return fmt.Errorf("%w: certificate serial, role, name, issuer, PEMs, and times are required", ErrInvalid)
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO certificates (`+certificateColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		certificate.SerialNumber,
-		certificate.Role,
-		certificate.Name,
-		certificate.IssuedBy,
-		certificate.IssuerSerial,
-		nullableStringPointerValue(certificate.RequestID),
-		certificate.CertificatePEM,
-		certificate.ClientCAPEM,
-		certificate.CertFile,
-		certificate.KeyFile,
-		timeText(certificate.NotBefore),
-		timeText(certificate.NotAfter),
-		timeText(certificate.CreatedAt),
-		nullableTime(certificate.RevokedAt),
-		nullableString(certificate.RevokedReason),
-	)
+	record := certificateToModel(certificate)
+	stmt := table.Certificates.INSERT(table.Certificates.AllColumns).MODEL(&record)
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
-}
-
-func nullableStringPointerValue(value *string) any {
-	if value == nil {
-		return nil
-	}
-	return *value
 }
 
 func (tx *sqlTx) GetCertificate(serial string) (Certificate, error) {
 	if serial == "" {
 		return Certificate{}, fmt.Errorf("%w: serial number is required", ErrInvalid)
 	}
-	row := tx.tx.QueryRowContext(tx.ctx,
-		"SELECT "+certificateColumns+" FROM certificates WHERE serial_number = ? AND not_after > ?",
-		serial, timeText(nowUTC()))
-	return scanCertificate(row)
+	var record model.Certificates
+	err := jet.SELECT(table.Certificates.AllColumns).
+		FROM(table.Certificates).
+		WHERE(
+			table.Certificates.SerialNumber.EQ(jet.String(serial)).
+				AND(table.Certificates.NotAfter.GT(jet.String(timeText(nowUTC())))),
+		).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return Certificate{}, mapError(err)
+	}
+	return certificateFromModel(record)
 }
 
 func (tx *sqlTx) ListCertificates(pageSize int32, pageToken string) ([]Certificate, string, error) {
 	limit := normalizeCertificatePageSize(pageSize)
-	var rows *sql.Rows
-	var err error
-	args := []any{timeText(nowUTC()), limit}
-	query := "SELECT " + certificateColumns + ` FROM certificates
-		WHERE not_after > ?`
+	now := timeText(nowUTC())
+	stmt := jet.SELECT(table.Certificates.AllColumns).
+		FROM(table.Certificates).
+		WHERE(table.Certificates.NotAfter.GT(jet.String(now)))
 	if pageToken != "" {
 		createdAt, serial, err := decodeCertificateToken(pageToken)
 		if err != nil {
 			return nil, "", err
 		}
-		query += ` AND (created_at < ? OR (created_at = ? AND serial_number > ?))`
-		args = []any{timeText(nowUTC()), createdAt, createdAt, serial, limit}
+		stmt = stmt.WHERE(
+			table.Certificates.NotAfter.GT(jet.String(now)).
+				AND(
+					table.Certificates.CreatedAt.LT(jet.String(createdAt)).
+						OR(
+							table.Certificates.CreatedAt.EQ(jet.String(createdAt)).
+								AND(table.Certificates.SerialNumber.GT(jet.String(serial))),
+						),
+				),
+		)
 	}
-	query += " ORDER BY created_at DESC, serial_number ASC LIMIT ?"
-	args[len(args)-1] = limit + 1
-	rows, err = tx.tx.QueryContext(tx.ctx, query, args...)
-	if err != nil {
+	stmt = stmt.
+		ORDER_BY(table.Certificates.CreatedAt.DESC(), table.Certificates.SerialNumber.ASC()).
+		LIMIT(int64(limit + 1))
+	var records []model.Certificates
+	if err := stmt.QueryContext(tx.ctx, tx.tx, &records); err != nil {
 		return nil, "", mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	certificates := make([]Certificate, 0, limit)
-	for rows.Next() {
-		certificate, err := scanCertificate(rows)
+	certificates := make([]Certificate, 0, len(records))
+	for _, record := range records {
+		certificate, err := certificateFromModel(record)
 		if err != nil {
 			return nil, "", err
 		}
 		certificates = append(certificates, certificate)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", mapError(err)
 	}
 	next := ""
 	if len(certificates) > limit {
@@ -178,7 +111,7 @@ func decodeCertificateToken(token string) (string, string, error) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", fmt.Errorf("%w: invalid page token", ErrInvalid)
 	}
-	if _, err := parseTime(parts[0]); err != nil {
+	if _, err := timeFromText(parts[0]); err != nil {
 		return "", "", err
 	}
 	return parts[0], parts[1], nil
@@ -191,10 +124,14 @@ func (tx *sqlTx) RevokeCertificate(serial, reason string, at time.Time) (Certifi
 	if at.IsZero() {
 		at = nowUTC()
 	}
-	result, err := tx.tx.ExecContext(tx.ctx,
-		`UPDATE certificates SET revoked_at = ?, revoked_reason = ?
-		 WHERE serial_number = ? AND revoked_at IS NULL`,
-		timeText(at), nullableString(reason), serial)
+	result, err := table.Certificates.
+		UPDATE(table.Certificates.RevokedAt, table.Certificates.RevokedReason).
+		SET(timeText(at), nullableStringValue(reason)).
+		WHERE(
+			table.Certificates.SerialNumber.EQ(jet.String(serial)).
+				AND(table.Certificates.RevokedAt.IS_NULL()),
+		).
+		ExecContext(tx.ctx, tx.tx)
 	if err != nil {
 		return Certificate{}, mapError(err)
 	}
@@ -216,64 +153,66 @@ func (tx *sqlTx) DeleteCertificate(serial string) error {
 	if serial == "" {
 		return fmt.Errorf("%w: serial number is required", ErrInvalid)
 	}
-	_, err := tx.tx.ExecContext(tx.ctx,
-		"DELETE FROM certificates WHERE serial_number = ?", serial)
+	_, err := table.Certificates.DELETE().
+		WHERE(table.Certificates.SerialNumber.EQ(jet.String(serial))).
+		ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
 func (tx *sqlTx) ListExpiredCertificates(before time.Time) ([]Certificate, error) {
-	rows, err := tx.tx.QueryContext(tx.ctx,
-		"SELECT "+certificateColumns+" FROM certificates WHERE not_after <= ? ORDER BY not_after",
-		timeText(before))
+	var records []model.Certificates
+	err := jet.SELECT(table.Certificates.AllColumns).
+		FROM(table.Certificates).
+		WHERE(table.Certificates.NotAfter.LT_EQ(jet.String(timeText(before)))).
+		ORDER_BY(table.Certificates.NotAfter.ASC()).
+		QueryContext(tx.ctx, tx.tx, &records)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-	certificates := make([]Certificate, 0)
-	for rows.Next() {
-		certificate, err := scanCertificate(rows)
+	certificates := make([]Certificate, 0, len(records))
+	for _, record := range records {
+		certificate, err := certificateFromModel(record)
 		if err != nil {
 			return nil, err
 		}
 		certificates = append(certificates, certificate)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
-	}
 	return certificates, nil
 }
 
 func (tx *sqlTx) ListRevokedSerials() ([]string, error) {
-	rows, err := tx.tx.QueryContext(tx.ctx,
-		`SELECT serial_number FROM certificates
-		 WHERE revoked_at IS NOT NULL AND not_after > ? ORDER BY serial_number`,
-		timeText(nowUTC()))
+	var records []model.Certificates
+	err := jet.SELECT(table.Certificates.AllColumns).
+		FROM(table.Certificates).
+		WHERE(
+			table.Certificates.RevokedAt.IS_NOT_NULL().
+				AND(table.Certificates.NotAfter.GT(jet.String(timeText(nowUTC())))),
+		).
+		ORDER_BY(table.Certificates.SerialNumber.ASC()).
+		QueryContext(tx.ctx, tx.tx, &records)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-	serials := make([]string, 0)
-	for rows.Next() {
-		var serial string
-		if err := rows.Scan(&serial); err != nil {
-			return nil, mapError(err)
-		}
-		serials = append(serials, serial)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
+	serials := make([]string, 0, len(records))
+	for _, record := range records {
+		serials = append(serials, stringValue(record.SerialNumber))
 	}
 	return serials, nil
 }
 
 func (tx *sqlTx) CountActiveCertificates(now time.Time) (int, error) {
-	var count int
-	err := tx.tx.QueryRowContext(tx.ctx,
-		`SELECT COUNT(*) FROM certificates
-		 WHERE revoked_at IS NULL AND not_after > ?`,
-		timeText(now)).Scan(&count)
+	var result struct {
+		Count int64
+	}
+	err := jet.SELECT(jet.COUNT(table.Certificates.SerialNumber).AS("count")).
+		FROM(table.Certificates).
+		WHERE(
+			table.Certificates.RevokedAt.IS_NULL().
+				AND(table.Certificates.NotAfter.GT(jet.String(timeText(now)))),
+		).
+		QueryContext(tx.ctx, tx.tx, &result)
 	if err != nil {
 		return 0, mapError(err)
 	}
-	return count, nil
+	return int(result.Count), nil
 }

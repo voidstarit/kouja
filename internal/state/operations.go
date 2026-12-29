@@ -1,54 +1,12 @@
 package state
 
 import (
-	"database/sql"
 	"fmt"
+
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/model"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
 )
-
-const operationColumns = `id, owner, volume_id, resource_uuid, action, request_id,
-	request_hash, intent_json, state, attempt, max_attempts, deadline_at,
-	last_error_code, last_error_retryable, created_at, updated_at`
-
-func scanOperation(row rowScanner) (Operation, error) {
-	var operation Operation
-	var requestID, lastErrorCode sql.NullString
-	var retryable int
-	var deadlineAt, createdAt, updatedAt string
-	if err := row.Scan(
-		&operation.ID,
-		&operation.Owner,
-		&operation.VolumeID,
-		&operation.ResourceUUID,
-		&operation.Action,
-		&requestID,
-		&operation.RequestHash,
-		&operation.IntentJSON,
-		&operation.State,
-		&operation.Attempt,
-		&operation.MaxAttempts,
-		&deadlineAt,
-		&lastErrorCode,
-		&retryable,
-		&createdAt,
-		&updatedAt,
-	); err != nil {
-		return Operation{}, notFound(err)
-	}
-	operation.RequestID = stringOrEmpty(requestID)
-	operation.LastErrorCode = stringOrEmpty(lastErrorCode)
-	operation.LastErrorRetryable = intBool(int64(retryable))
-	var err error
-	if operation.DeadlineAt, err = parseTime(deadlineAt); err != nil {
-		return Operation{}, err
-	}
-	if operation.CreatedAt, err = parseTime(createdAt); err != nil {
-		return Operation{}, err
-	}
-	if operation.UpdatedAt, err = parseTime(updatedAt); err != nil {
-		return Operation{}, err
-	}
-	return operation, nil
-}
 
 func (tx *sqlTx) GetOperation(owner, volumeID, action, requestHash string) (Operation, error) {
 	if err := validateOwnerVolume(owner, volumeID); err != nil {
@@ -57,62 +15,74 @@ func (tx *sqlTx) GetOperation(owner, volumeID, action, requestHash string) (Oper
 	if action == "" || requestHash == "" {
 		return Operation{}, fmt.Errorf("%w: action and request_hash are required", ErrInvalid)
 	}
-	row := tx.tx.QueryRowContext(tx.ctx,
-		"SELECT "+operationColumns+` FROM operations
-		 WHERE owner = ? AND volume_id = ? AND action = ? AND request_hash = ?`,
-		owner, volumeID, action, requestHash)
-	return scanOperation(row)
+	var record model.Operations
+	err := jet.SELECT(table.Operations.AllColumns).
+		FROM(table.Operations).
+		WHERE(
+			table.Operations.Owner.EQ(jet.String(owner)).
+				AND(table.Operations.VolumeID.EQ(jet.String(volumeID))).
+				AND(table.Operations.Action.EQ(jet.String(action))).
+				AND(table.Operations.RequestHash.EQ(jet.String(requestHash))),
+		).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return Operation{}, mapError(err)
+	}
+	return operationFromModel(record)
 }
 
 func (tx *sqlTx) GetOperationByID(id string) (Operation, error) {
 	if id == "" {
 		return Operation{}, fmt.Errorf("%w: operation id is required", ErrInvalid)
 	}
-	row := tx.tx.QueryRowContext(tx.ctx,
-		"SELECT "+operationColumns+" FROM operations WHERE id = ?", id)
-	return scanOperation(row)
+	var record model.Operations
+	err := jet.SELECT(table.Operations.AllColumns).
+		FROM(table.Operations).
+		WHERE(table.Operations.ID.EQ(jet.String(id))).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return Operation{}, mapError(err)
+	}
+	return operationFromModel(record)
 }
 
 func (tx *sqlTx) ListOperations(owner, volumeID string) ([]Operation, error) {
-	query := "SELECT " + operationColumns + " FROM operations"
-	args := make([]any, 0, 2)
+	stmt := jet.SELECT(table.Operations.AllColumns).FROM(table.Operations)
 	switch {
 	case owner != "" && volumeID != "":
-		query += " WHERE owner = ? AND volume_id = ?"
-		args = append(args, owner, volumeID)
+		stmt = stmt.WHERE(
+			table.Operations.Owner.EQ(jet.String(owner)).
+				AND(table.Operations.VolumeID.EQ(jet.String(volumeID))),
+		)
 	case owner != "":
-		query += " WHERE owner = ?"
-		args = append(args, owner)
+		stmt = stmt.WHERE(table.Operations.Owner.EQ(jet.String(owner)))
 	case volumeID != "":
-		query += " WHERE volume_id = ?"
-		args = append(args, volumeID)
+		stmt = stmt.WHERE(table.Operations.VolumeID.EQ(jet.String(volumeID)))
 	}
-	query += " ORDER BY created_at DESC, id"
-	return tx.queryOperations(query, args...)
+	stmt = stmt.ORDER_BY(table.Operations.CreatedAt.DESC(), table.Operations.ID.ASC())
+	return tx.queryOperations(stmt)
 }
 
 func (tx *sqlTx) ListRunningOperations() ([]Operation, error) {
-	return tx.queryOperations("SELECT " + operationColumns +
-		" FROM operations WHERE state = 'running' ORDER BY created_at, id")
+	stmt := jet.SELECT(table.Operations.AllColumns).
+		FROM(table.Operations).
+		WHERE(table.Operations.State.EQ(jet.String("running"))).
+		ORDER_BY(table.Operations.CreatedAt.ASC(), table.Operations.ID.ASC())
+	return tx.queryOperations(stmt)
 }
 
-func (tx *sqlTx) queryOperations(query string, args ...any) ([]Operation, error) {
-	rows, err := tx.tx.QueryContext(tx.ctx, query, args...)
-	if err != nil {
+func (tx *sqlTx) queryOperations(stmt jet.SelectStatement) ([]Operation, error) {
+	var records []model.Operations
+	if err := stmt.QueryContext(tx.ctx, tx.tx, &records); err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	operations := make([]Operation, 0)
-	for rows.Next() {
-		operation, err := scanOperation(rows)
+	operations := make([]Operation, 0, len(records))
+	for _, record := range records {
+		operation, err := operationFromModel(record)
 		if err != nil {
 			return nil, err
 		}
 		operations = append(operations, operation)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
 	}
 	return operations, nil
 }
@@ -121,41 +91,24 @@ func (tx *sqlTx) PutOperation(operation Operation) error {
 	if err := validateOperation(operation); err != nil {
 		return err
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO operations (
-			id, owner, volume_id, resource_uuid, action, request_id, request_hash,
-			intent_json, state, attempt, max_attempts, deadline_at, last_error_code,
-			last_error_retryable, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			resource_uuid = excluded.resource_uuid,
-			request_id = excluded.request_id,
-			request_hash = excluded.request_hash,
-			intent_json = excluded.intent_json,
-			state = excluded.state,
-			attempt = excluded.attempt,
-			max_attempts = excluded.max_attempts,
-			deadline_at = excluded.deadline_at,
-			last_error_code = excluded.last_error_code,
-			last_error_retryable = excluded.last_error_retryable,
-			updated_at = excluded.updated_at`,
-		operation.ID,
-		operation.Owner,
-		operation.VolumeID,
-		operation.ResourceUUID,
-		operation.Action,
-		nullableString(operation.RequestID),
-		operation.RequestHash,
-		operation.IntentJSON,
-		operation.State,
-		operation.Attempt,
-		operation.MaxAttempts,
-		timeText(operation.DeadlineAt),
-		nullableString(operation.LastErrorCode),
-		boolInt(operation.LastErrorRetryable),
-		timeText(operation.CreatedAt),
-		timeText(operation.UpdatedAt),
-	)
+	record := operationToModel(operation)
+	stmt := table.Operations.INSERT(table.Operations.AllColumns).
+		MODEL(&record).
+		ON_CONFLICT(table.Operations.ID).
+		DO_UPDATE(jet.SET(
+			table.Operations.ResourceUUID.SET(table.Operations.EXCLUDED.ResourceUUID),
+			table.Operations.RequestID.SET(table.Operations.EXCLUDED.RequestID),
+			table.Operations.RequestHash.SET(table.Operations.EXCLUDED.RequestHash),
+			table.Operations.IntentJSON.SET(table.Operations.EXCLUDED.IntentJSON),
+			table.Operations.State.SET(table.Operations.EXCLUDED.State),
+			table.Operations.Attempt.SET(table.Operations.EXCLUDED.Attempt),
+			table.Operations.MaxAttempts.SET(table.Operations.EXCLUDED.MaxAttempts),
+			table.Operations.DeadlineAt.SET(table.Operations.EXCLUDED.DeadlineAt),
+			table.Operations.LastErrorCode.SET(table.Operations.EXCLUDED.LastErrorCode),
+			table.Operations.LastErrorRetryable.SET(table.Operations.EXCLUDED.LastErrorRetryable),
+			table.Operations.UpdatedAt.SET(table.Operations.EXCLUDED.UpdatedAt),
+		))
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
@@ -166,20 +119,16 @@ func (tx *sqlTx) PutGrant(grant Grant) error {
 	if grant.NodeID == "" || grant.NodeCallerID == "" {
 		return fmt.Errorf("%w: node_id and node_caller_id are required", ErrInvalid)
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO grants (owner, volume_id, node_id, node_caller_id, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(owner, volume_id, node_id) DO UPDATE SET
-			node_caller_id = excluded.node_caller_id,
-			expires_at = excluded.expires_at,
-			created_at = excluded.created_at`,
-		grant.Owner,
-		grant.VolumeID,
-		grant.NodeID,
-		grant.NodeCallerID,
-		timeText(grant.ExpiresAt),
-		timeText(grant.CreatedAt),
-	)
+	record := grantToModel(grant)
+	stmt := table.Grants.INSERT(table.Grants.AllColumns).
+		MODEL(&record).
+		ON_CONFLICT(table.Grants.Owner, table.Grants.VolumeID, table.Grants.NodeID).
+		DO_UPDATE(jet.SET(
+			table.Grants.NodeCallerID.SET(table.Grants.EXCLUDED.NodeCallerID),
+			table.Grants.ExpiresAt.SET(table.Grants.EXCLUDED.ExpiresAt),
+			table.Grants.CreatedAt.SET(table.Grants.EXCLUDED.CreatedAt),
+		))
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
@@ -190,66 +139,46 @@ func (tx *sqlTx) GetGrant(owner, volumeID, nodeID string) (Grant, error) {
 	if nodeID == "" {
 		return Grant{}, fmt.Errorf("%w: node_id is required", ErrInvalid)
 	}
-	row := tx.tx.QueryRowContext(tx.ctx, `
-		SELECT owner, volume_id, node_id, node_caller_id, expires_at, created_at
-		FROM grants WHERE owner = ? AND volume_id = ? AND node_id = ?`,
-		owner, volumeID, nodeID)
-	var grant Grant
-	var expiresAt, createdAt string
-	if err := row.Scan(&grant.Owner, &grant.VolumeID, &grant.NodeID,
-		&grant.NodeCallerID, &expiresAt, &createdAt); err != nil {
-		return Grant{}, notFound(err)
+	var record model.Grants
+	err := jet.SELECT(table.Grants.AllColumns).
+		FROM(table.Grants).
+		WHERE(
+			table.Grants.Owner.EQ(jet.String(owner)).
+				AND(table.Grants.VolumeID.EQ(jet.String(volumeID))).
+				AND(table.Grants.NodeID.EQ(jet.String(nodeID))),
+		).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return Grant{}, mapError(err)
 	}
-	var err error
-	if grant.ExpiresAt, err = parseTime(expiresAt); err != nil {
-		return Grant{}, err
-	}
-	if grant.CreatedAt, err = parseTime(createdAt); err != nil {
-		return Grant{}, err
-	}
-	return grant, nil
+	return grantFromModel(record)
 }
 
 func (tx *sqlTx) ListGrants(owner, volumeID string) ([]Grant, error) {
-	query := `SELECT owner, volume_id, node_id, node_caller_id, expires_at, created_at
-		FROM grants`
-	args := make([]any, 0, 2)
+	stmt := jet.SELECT(table.Grants.AllColumns).FROM(table.Grants)
 	switch {
 	case owner != "" && volumeID != "":
-		query += " WHERE owner = ? AND volume_id = ?"
-		args = append(args, owner, volumeID)
+		stmt = stmt.WHERE(
+			table.Grants.Owner.EQ(jet.String(owner)).
+				AND(table.Grants.VolumeID.EQ(jet.String(volumeID))),
+		)
 	case owner != "":
-		query += " WHERE owner = ?"
-		args = append(args, owner)
+		stmt = stmt.WHERE(table.Grants.Owner.EQ(jet.String(owner)))
 	case volumeID != "":
-		query += " WHERE volume_id = ?"
-		args = append(args, volumeID)
+		stmt = stmt.WHERE(table.Grants.VolumeID.EQ(jet.String(volumeID)))
 	}
-	query += " ORDER BY expires_at, node_id"
-	rows, err := tx.tx.QueryContext(tx.ctx, query, args...)
-	if err != nil {
+	stmt = stmt.ORDER_BY(table.Grants.ExpiresAt.ASC(), table.Grants.NodeID.ASC())
+	var records []model.Grants
+	if err := stmt.QueryContext(tx.ctx, tx.tx, &records); err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	grants := make([]Grant, 0)
-	for rows.Next() {
-		var grant Grant
-		var expiresAt, createdAt string
-		if err := rows.Scan(&grant.Owner, &grant.VolumeID, &grant.NodeID,
-			&grant.NodeCallerID, &expiresAt, &createdAt); err != nil {
-			return nil, mapError(err)
-		}
-		if grant.ExpiresAt, err = parseTime(expiresAt); err != nil {
-			return nil, err
-		}
-		if grant.CreatedAt, err = parseTime(createdAt); err != nil {
+	grants := make([]Grant, 0, len(records))
+	for _, record := range records {
+		grant, err := grantFromModel(record)
+		if err != nil {
 			return nil, err
 		}
 		grants = append(grants, grant)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
 	}
 	return grants, nil
 }
@@ -261,9 +190,13 @@ func (tx *sqlTx) DeleteGrant(owner, volumeID, nodeID string) error {
 	if nodeID == "" {
 		return fmt.Errorf("%w: node_id is required", ErrInvalid)
 	}
-	result, err := tx.tx.ExecContext(tx.ctx,
-		"DELETE FROM grants WHERE owner = ? AND volume_id = ? AND node_id = ?",
-		owner, volumeID, nodeID)
+	result, err := table.Grants.DELETE().
+		WHERE(
+			table.Grants.Owner.EQ(jet.String(owner)).
+				AND(table.Grants.VolumeID.EQ(jet.String(volumeID))).
+				AND(table.Grants.NodeID.EQ(jet.String(nodeID))),
+		).
+		ExecContext(tx.ctx, tx.tx)
 	if err != nil {
 		return mapError(err)
 	}

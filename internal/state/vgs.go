@@ -1,55 +1,44 @@
 package state
 
-import "fmt"
+import (
+	"fmt"
+
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/model"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
+)
 
 func (tx *sqlTx) GetVG(name string) (VG, error) {
 	if name == "" {
 		return VG{}, fmt.Errorf("%w: vg name is required", ErrInvalid)
 	}
-	row := tx.tx.QueryRowContext(tx.ctx, `
-		SELECT name, uuid, state, registered_at, updated_at
-		FROM vgs WHERE name = ?`, name)
-	var vg VG
-	var registeredAt, updatedAt string
-	if err := row.Scan(&vg.Name, &vg.UUID, &vg.State, &registeredAt, &updatedAt); err != nil {
-		return VG{}, notFound(err)
+	var record model.Vgs
+	err := jet.SELECT(table.Vgs.AllColumns).
+		FROM(table.Vgs).
+		WHERE(table.Vgs.Name.EQ(jet.String(name))).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return VG{}, mapError(err)
 	}
-	var err error
-	if vg.RegisteredAt, err = parseTime(registeredAt); err != nil {
-		return VG{}, err
-	}
-	if vg.UpdatedAt, err = parseTime(updatedAt); err != nil {
-		return VG{}, err
-	}
-	return vg, nil
+	return vgFromModel(record)
 }
 
 func (tx *sqlTx) ListVGs() ([]VG, error) {
-	rows, err := tx.tx.QueryContext(tx.ctx, `
-		SELECT name, uuid, state, registered_at, updated_at
-		FROM vgs ORDER BY name`)
+	var records []model.Vgs
+	err := jet.SELECT(table.Vgs.AllColumns).
+		FROM(table.Vgs).
+		ORDER_BY(table.Vgs.Name.ASC()).
+		QueryContext(tx.ctx, tx.tx, &records)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	vgs := make([]VG, 0)
-	for rows.Next() {
-		var vg VG
-		var registeredAt, updatedAt string
-		if err := rows.Scan(&vg.Name, &vg.UUID, &vg.State, &registeredAt, &updatedAt); err != nil {
-			return nil, mapError(err)
-		}
-		if vg.RegisteredAt, err = parseTime(registeredAt); err != nil {
-			return nil, err
-		}
-		if vg.UpdatedAt, err = parseTime(updatedAt); err != nil {
+	vgs := make([]VG, 0, len(records))
+	for _, record := range records {
+		vg, err := vgFromModel(record)
+		if err != nil {
 			return nil, err
 		}
 		vgs = append(vgs, vg)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
 	}
 	return vgs, nil
 }
@@ -58,19 +47,16 @@ func (tx *sqlTx) PutVG(vg VG) error {
 	if vg.Name == "" || vg.UUID == "" || vg.State == "" {
 		return fmt.Errorf("%w: vg name, uuid, and state are required", ErrInvalid)
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO vgs (name, uuid, state, registered_at, updated_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET
-			uuid = excluded.uuid,
-			state = excluded.state,
-			updated_at = excluded.updated_at`,
-		vg.Name,
-		vg.UUID,
-		vg.State,
-		timeText(vg.RegisteredAt),
-		timeText(vg.UpdatedAt),
-	)
+	record := vgToModel(vg)
+	stmt := table.Vgs.INSERT(table.Vgs.AllColumns).
+		MODEL(&record).
+		ON_CONFLICT(table.Vgs.Name).
+		DO_UPDATE(jet.SET(
+			table.Vgs.UUID.SET(table.Vgs.EXCLUDED.UUID),
+			table.Vgs.State.SET(table.Vgs.EXCLUDED.State),
+			table.Vgs.UpdatedAt.SET(table.Vgs.EXCLUDED.UpdatedAt),
+		))
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
@@ -78,7 +64,9 @@ func (tx *sqlTx) DeleteVG(name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: vg name is required", ErrInvalid)
 	}
-	result, err := tx.tx.ExecContext(tx.ctx, "DELETE FROM vgs WHERE name = ?", name)
+	result, err := table.Vgs.DELETE().
+		WHERE(table.Vgs.Name.EQ(jet.String(name))).
+		ExecContext(tx.ctx, tx.tx)
 	if err != nil {
 		return mapError(err)
 	}
@@ -96,20 +84,28 @@ func (tx *sqlTx) GetSetting(key string) (string, error) {
 	if key == "" {
 		return "", fmt.Errorf("%w: setting key is required", ErrInvalid)
 	}
-	var value string
-	if err := tx.tx.QueryRowContext(tx.ctx,
-		"SELECT value FROM settings WHERE key = ?", key).Scan(&value); err != nil {
-		return "", notFound(err)
+	var record model.Settings
+	err := jet.SELECT(table.Settings.AllColumns).
+		FROM(table.Settings).
+		WHERE(table.Settings.Key.EQ(jet.String(key))).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return "", mapError(err)
 	}
-	return value, nil
+	return record.Value, nil
 }
 
 func (tx *sqlTx) PutSetting(key, value string) error {
 	if key == "" {
 		return fmt.Errorf("%w: setting key is required", ErrInvalid)
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO settings (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	record := model.Settings{Key: stringPtr(key), Value: value}
+	stmt := table.Settings.INSERT(table.Settings.AllColumns).
+		MODEL(&record).
+		ON_CONFLICT(table.Settings.Key).
+		DO_UPDATE(jet.SET(
+			table.Settings.Value.SET(table.Settings.EXCLUDED.Value),
+		))
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }

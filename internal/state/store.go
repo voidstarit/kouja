@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
 	_ "modernc.org/sqlite"
 )
 
@@ -97,30 +99,39 @@ func sqliteDSN(path string) string {
 }
 
 func (s *Store) checkIntegrity(ctx context.Context) error {
-	var result string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
+	// PRAGMA statements cannot be expressed with the Jet DSL.
+	var result struct {
+		IntegrityCheck string
+	}
+	stmt := jet.RawStatement("PRAGMA integrity_check")
+	if err := stmt.QueryContext(ctx, s.db, &result); err != nil {
 		return fmt.Errorf("state: integrity check: %w", err)
 	}
-	if !strings.EqualFold(result, "ok") {
-		return fmt.Errorf("state: integrity check failed: %s", result)
+	if !strings.EqualFold(result.IntegrityCheck, "ok") {
+		return fmt.Errorf("state: integrity check failed: %s", result.IntegrityCheck)
 	}
 	return nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `
+	// Schema DDL and the migration bootstrap table must run as raw DDL.
+	if _, err := jet.RawStatement(`
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY,
 			applied_at TEXT NOT NULL
-		)`); err != nil {
+		)`).ExecContext(ctx, s.db); err != nil {
 		return fmt.Errorf("state: create migrations table: %w", err)
 	}
 
-	var current int
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
+	var versionRow struct {
+		Current int32
+	}
+	if err := jet.SELECT(jet.COALESCE(jet.MAX(table.SchemaMigrations.Version), jet.Int64(0)).AS("current")).
+		FROM(table.SchemaMigrations).
+		QueryContext(ctx, s.db, &versionRow); err != nil {
 		return fmt.Errorf("state: read schema version: %w", err)
 	}
+	current := int(versionRow.Current)
 	if current > schemaVersion {
 		return fmt.Errorf("%w: database version %d, binary version %d", ErrSchemaNewer, current, schemaVersion)
 	}
@@ -149,13 +160,13 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}()
 		for _, statement := range statements {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
+			if _, err := jet.RawStatement(statement).ExecContext(ctx, tx); err != nil {
 				return fmt.Errorf("state: apply migration %d: %w", version, err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-			version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		if _, err := table.SchemaMigrations.INSERT(table.SchemaMigrations.Version, table.SchemaMigrations.AppliedAt).
+			VALUES(jet.Int64(int64(version)), jet.String(time.Now().UTC().Format(time.RFC3339Nano))).
+			ExecContext(ctx, tx); err != nil {
 			return fmt.Errorf("state: record migration %d: %w", version, err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -246,8 +257,10 @@ func vacuumInto(ctx context.Context, db *sql.DB, destination string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("state: inspect backup destination: %w", err)
 	}
+	// VACUUM INTO cannot bind its destination filename, so escape the path
+	// and isolate it as a raw statement.
 	quoted := strings.ReplaceAll(destination, "'", "''")
-	if _, err := db.ExecContext(ctx, "VACUUM INTO '"+quoted+"'"); err != nil { //nolint:gosec // SQLite VACUUM INTO cannot bind a filename; the value is quote-escaped
+	if _, err := jet.RawStatement("VACUUM INTO '"+quoted+"'").ExecContext(ctx, db); err != nil { //nolint:gosec // SQLite VACUUM INTO cannot bind a filename; the value is quote-escaped
 		return fmt.Errorf("state: vacuum into %q: %w", destination, err)
 	}
 	file, err := os.OpenFile(destination, os.O_RDONLY, 0) //nolint:gosec // destination is the validated backup output

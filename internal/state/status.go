@@ -1,6 +1,10 @@
 package state
 
-import "database/sql"
+import (
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/model"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
+)
 
 // VolumeStatus is the joined read model used by the local admin UI. Related
 // rows are nil when the corresponding observation or export does not exist.
@@ -16,27 +20,10 @@ var volumeStates = []string{
 	"resizing", "deleting", "failed", "drift",
 }
 
-const volumeStatusColumns = `v.owner, v.volume_id, v.resource_uuid, v.lv_name, v.vg_name,
-	v.requested_size_bytes, v.actual_size_bytes, v.state, v.drift_reasons,
-	v.last_operation_id, v.error_code, v.legacy_identity, v.created_at, v.updated_at,
-	e.owner, e.volume_id, e.protocol, e.initiator, e.target_name, e.lun, e.nsid,
-	e.portal, e.state, e.created_at, e.updated_at,
-	o.owner, o.volume_id, o.lv_present, o.observed_size_bytes, o.device_path,
-	o.observed_at, o.source,
-	x.owner, x.volume_id, x.target_present, x.namespace_present, x.acl_present,
-	x.active_sessions, x.session_state, x.observed_initiator, x.observed_at, x.source`
-
-const volumeStatusQuery = `
-	SELECT ` + volumeStatusColumns + `
-	FROM volumes v
-	LEFT JOIN exports e
-		ON e.owner = v.owner AND e.volume_id = v.volume_id
-	LEFT JOIN volume_observations o
-		ON o.owner = v.owner AND o.volume_id = v.volume_id
-	LEFT JOIN export_observations x
-		ON x.owner = v.owner AND x.volume_id = v.volume_id
-	WHERE v.state != 'deleted'
-	ORDER BY v.updated_at DESC, v.owner, v.volume_id`
+type volumeStatusKey struct {
+	owner    string
+	volumeID string
+}
 
 func (tx *sqlTx) ListVolumeStatuses(limit int) ([]VolumeStatus, error) {
 	if limit <= 0 {
@@ -45,143 +32,120 @@ func (tx *sqlTx) ListVolumeStatuses(limit int) ([]VolumeStatus, error) {
 	if limit > 256 {
 		limit = 256
 	}
-	rows, err := tx.tx.QueryContext(tx.ctx, volumeStatusQuery+" LIMIT ?", limit)
-	if err != nil {
-		return nil, mapError(err)
-	}
-	return scanVolumeStatuses(rows, limit)
+	return tx.listVolumeStatuses(limit)
 }
 
 // ListVolumeStatusesAll returns every live volume status. It is used by the
 // per-volume OpenTelemetry metric callback; the admin UI keeps the bounded
 // ListVolumeStatuses view.
 func (tx *sqlTx) ListVolumeStatusesAll() ([]VolumeStatus, error) {
-	rows, err := tx.tx.QueryContext(tx.ctx, volumeStatusQuery)
-	if err != nil {
-		return nil, mapError(err)
-	}
-	return scanVolumeStatuses(rows, 256)
+	return tx.listVolumeStatuses(0)
 }
 
-func scanVolumeStatuses(rows *sql.Rows, capacity int) ([]VolumeStatus, error) {
-	defer func() { _ = rows.Close() }()
-	statuses := make([]VolumeStatus, 0, capacity)
-	for rows.Next() {
-		status, err := scanVolumeStatus(rows)
+func (tx *sqlTx) listVolumeStatuses(limit int) ([]VolumeStatus, error) {
+	stmt := jet.SELECT(table.Volumes.AllColumns).
+		FROM(table.Volumes).
+		WHERE(table.Volumes.State.NOT_EQ(jet.String("deleted"))).
+		ORDER_BY(
+			table.Volumes.UpdatedAt.DESC(),
+			table.Volumes.Owner.ASC(),
+			table.Volumes.VolumeID.ASC(),
+		)
+	if limit > 0 {
+		stmt = stmt.LIMIT(int64(limit))
+	}
+	var volumeRecords []model.Volumes
+	if err := stmt.QueryContext(tx.ctx, tx.tx, &volumeRecords); err != nil {
+		return nil, mapError(err)
+	}
+
+	exports, err := tx.exportMap()
+	if err != nil {
+		return nil, err
+	}
+	observations, err := tx.observationMap()
+	if err != nil {
+		return nil, err
+	}
+	exportObservations, err := tx.exportObservationMap()
+	if err != nil {
+		return nil, err
+	}
+
+	statuses := make([]VolumeStatus, 0, len(volumeRecords))
+	for _, record := range volumeRecords {
+		volume, err := volumeFromModel(record)
 		if err != nil {
 			return nil, err
 		}
+		status := VolumeStatus{Volume: volume}
+		key := volumeStatusKey{owner: volume.Owner, volumeID: volume.VolumeID}
+		if record, ok := exports[key]; ok {
+			export, err := exportFromModel(record)
+			if err != nil {
+				return nil, err
+			}
+			status.Export = &export
+		}
+		if record, ok := observations[key]; ok {
+			observation, err := observationFromModel(record)
+			if err != nil {
+				return nil, err
+			}
+			status.Observation = &observation
+		}
+		if record, ok := exportObservations[key]; ok {
+			observation, err := exportObservationFromModel(record)
+			if err != nil {
+				return nil, err
+			}
+			status.ExportObservation = &observation
+		}
 		statuses = append(statuses, status)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
 	}
 	return statuses, nil
 }
 
-func scanVolumeStatus(row rowScanner) (VolumeStatus, error) {
-	var status VolumeStatus
-	var volume Volume
-	var actual sql.NullInt64
-	var driftReasons, lastOperationID, errorCode, legacyIdentity sql.NullString
-	var volumeCreated, volumeUpdated string
+func (tx *sqlTx) exportMap() (map[volumeStatusKey]model.Exports, error) {
+	var records []model.Exports
+	if err := jet.SELECT(table.Exports.AllColumns).
+		FROM(table.Exports).
+		QueryContext(tx.ctx, tx.tx, &records); err != nil {
+		return nil, mapError(err)
+	}
+	result := make(map[volumeStatusKey]model.Exports, len(records))
+	for _, record := range records {
+		result[volumeStatusKey{owner: record.Owner, volumeID: record.VolumeID}] = record
+	}
+	return result, nil
+}
 
-	var eOwner, eVolumeID, eProtocol, eInitiator, eTarget, ePortal, eState sql.NullString
-	var eLUN, eNSID sql.NullInt64
-	var eCreated, eUpdated sql.NullString
+func (tx *sqlTx) observationMap() (map[volumeStatusKey]model.VolumeObservations, error) {
+	var records []model.VolumeObservations
+	if err := jet.SELECT(table.VolumeObservations.AllColumns).
+		FROM(table.VolumeObservations).
+		QueryContext(tx.ctx, tx.tx, &records); err != nil {
+		return nil, mapError(err)
+	}
+	result := make(map[volumeStatusKey]model.VolumeObservations, len(records))
+	for _, record := range records {
+		result[volumeStatusKey{owner: record.Owner, volumeID: record.VolumeID}] = record
+	}
+	return result, nil
+}
 
-	var oOwner, oVolumeID sql.NullString
-	var oLVPresent sql.NullInt64
-	var oSize sql.NullInt64
-	var oDevicePath, oObservedAt, oSource sql.NullString
-
-	var xOwner, xVolumeID sql.NullString
-	var xTarget, xNamespace, xACL, xSessions sql.NullInt64
-	var xSessionState, xObservedInitiator, xObservedAt, xSource sql.NullString
-
-	if err := row.Scan(
-		&volume.Owner, &volume.VolumeID, &volume.ResourceUUID, &volume.LVName, &volume.VGName,
-		&volume.RequestedSizeBytes, &actual, &volume.State, &driftReasons,
-		&lastOperationID, &errorCode, &legacyIdentity, &volumeCreated, &volumeUpdated,
-		&eOwner, &eVolumeID, &eProtocol, &eInitiator, &eTarget, &eLUN, &eNSID,
-		&ePortal, &eState, &eCreated, &eUpdated,
-		&oOwner, &oVolumeID, &oLVPresent, &oSize, &oDevicePath, &oObservedAt, &oSource,
-		&xOwner, &xVolumeID, &xTarget, &xNamespace, &xACL, &xSessions,
-		&xSessionState, &xObservedInitiator, &xObservedAt, &xSource,
-	); err != nil {
-		return VolumeStatus{}, notFound(err)
+func (tx *sqlTx) exportObservationMap() (map[volumeStatusKey]model.ExportObservations, error) {
+	var records []model.ExportObservations
+	if err := jet.SELECT(table.ExportObservations.AllColumns).
+		FROM(table.ExportObservations).
+		QueryContext(tx.ctx, tx.tx, &records); err != nil {
+		return nil, mapError(err)
 	}
-
-	if actual.Valid {
-		volume.ActualSizeBytes = actual.Int64
+	result := make(map[volumeStatusKey]model.ExportObservations, len(records))
+	for _, record := range records {
+		result[volumeStatusKey{owner: record.Owner, volumeID: record.VolumeID}] = record
 	}
-	volume.LastOperationID = stringOrEmpty(lastOperationID)
-	volume.ErrorCode = stringOrEmpty(errorCode)
-	var err error
-	if volume.DriftReasons, err = decodeStrings(driftReasons); err != nil {
-		return VolumeStatus{}, err
-	}
-	if volume.LegacyIdentity, err = decodeMap(legacyIdentity); err != nil {
-		return VolumeStatus{}, err
-	}
-	if volume.CreatedAt, err = parseTime(volumeCreated); err != nil {
-		return VolumeStatus{}, err
-	}
-	if volume.UpdatedAt, err = parseTime(volumeUpdated); err != nil {
-		return VolumeStatus{}, err
-	}
-	status.Volume = volume
-
-	if eOwner.Valid {
-		export := &Export{
-			Owner: stringOrEmpty(eOwner), VolumeID: stringOrEmpty(eVolumeID),
-			Protocol: stringOrEmpty(eProtocol), Initiator: stringOrEmpty(eInitiator),
-			TargetName: stringOrEmpty(eTarget), LUN: nullableInt32(eLUN), NSID: nullableInt32(eNSID),
-			Portal: stringOrEmpty(ePortal), State: stringOrEmpty(eState),
-		}
-		if export.CreatedAt, err = parseTime(stringOrEmpty(eCreated)); err != nil {
-			return VolumeStatus{}, err
-		}
-		if export.UpdatedAt, err = parseTime(stringOrEmpty(eUpdated)); err != nil {
-			return VolumeStatus{}, err
-		}
-		status.Export = export
-	}
-
-	if oOwner.Valid {
-		observation := &Observation{
-			Owner: stringOrEmpty(oOwner), VolumeID: stringOrEmpty(oVolumeID),
-			LVPresent:  oLVPresent.Valid && oLVPresent.Int64 != 0,
-			DevicePath: stringOrEmpty(oDevicePath), Source: stringOrEmpty(oSource),
-		}
-		if oSize.Valid {
-			observation.ObservedSizeBytes = oSize.Int64
-		}
-		if observation.ObservedAt, err = parseTime(stringOrEmpty(oObservedAt)); err != nil {
-			return VolumeStatus{}, err
-		}
-		status.Observation = observation
-	}
-
-	if xOwner.Valid {
-		observation := &ExportObservation{
-			Owner: stringOrEmpty(xOwner), VolumeID: stringOrEmpty(xVolumeID),
-			TargetPresent:     xTarget.Valid && xTarget.Int64 != 0,
-			NamespacePresent:  xNamespace.Valid && xNamespace.Int64 != 0,
-			ACLPresent:        xACL.Valid && xACL.Int64 != 0,
-			SessionState:      stringOrEmpty(xSessionState),
-			ObservedInitiator: stringOrEmpty(xObservedInitiator),
-			Source:            stringOrEmpty(xSource),
-		}
-		if xSessions.Valid {
-			observation.ActiveSessions = int32(xSessions.Int64) //nolint:gosec // session counts are kernel-sized and bounded by LIO/nvmet
-		}
-		if observation.ObservedAt, err = parseTime(stringOrEmpty(xObservedAt)); err != nil {
-			return VolumeStatus{}, err
-		}
-		status.ExportObservation = observation
-	}
-	return status, nil
+	return result, nil
 }
 
 func (tx *sqlTx) VolumeStateCounts() (map[string]int, error) {
@@ -189,21 +153,23 @@ func (tx *sqlTx) VolumeStateCounts() (map[string]int, error) {
 	for _, state := range volumeStates {
 		counts[state] = 0
 	}
-	rows, err := tx.tx.QueryContext(tx.ctx, "SELECT state, COUNT(*) FROM volumes WHERE state != 'deleted' GROUP BY state")
+	var rows []struct {
+		State string
+		Count int64
+	}
+	err := jet.SELECT(
+		table.Volumes.State.AS("state"),
+		jet.COUNT(table.Volumes.State).AS("count"),
+	).
+		FROM(table.Volumes).
+		WHERE(table.Volumes.State.NOT_EQ(jet.String("deleted"))).
+		GROUP_BY(table.Volumes.State).
+		QueryContext(tx.ctx, tx.tx, &rows)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var state string
-		var count int
-		if err := rows.Scan(&state, &count); err != nil {
-			return nil, mapError(err)
-		}
-		counts[state] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapError(err)
+	for _, row := range rows {
+		counts[row.State] = int(row.Count)
 	}
 	return counts, nil
 }
@@ -215,16 +181,36 @@ func (tx *sqlTx) ListRecentOperations(limit int) ([]Operation, error) {
 	if limit > 64 {
 		limit = 64
 	}
-	return tx.queryOperations("SELECT "+operationColumns+` FROM operations
-		WHERE state IN ('running', 'failed', 'needs_attention')
-		ORDER BY updated_at DESC, id DESC LIMIT ?`, limit)
+	stmt := jet.SELECT(table.Operations.AllColumns).
+		FROM(table.Operations).
+		WHERE(
+			table.Operations.State.IN(
+				jet.String("running"),
+				jet.String("failed"),
+				jet.String("needs_attention"),
+			),
+		).
+		ORDER_BY(table.Operations.UpdatedAt.DESC(), table.Operations.ID.DESC()).
+		LIMIT(int64(limit))
+	return tx.queryOperations(stmt)
 }
 
 func (tx *sqlTx) OperationCount() (int, error) {
-	var count int
-	if err := tx.tx.QueryRowContext(tx.ctx, `SELECT COUNT(*) FROM operations
-		WHERE state IN ('running', 'failed', 'needs_attention')`).Scan(&count); err != nil {
+	var result struct {
+		Count int64
+	}
+	err := jet.SELECT(jet.COUNT(table.Operations.ID).AS("count")).
+		FROM(table.Operations).
+		WHERE(
+			table.Operations.State.IN(
+				jet.String("running"),
+				jet.String("failed"),
+				jet.String("needs_attention"),
+			),
+		).
+		QueryContext(tx.ctx, tx.tx, &result)
+	if err != nil {
 		return 0, mapError(err)
 	}
-	return count, nil
+	return int(result.Count), nil
 }
