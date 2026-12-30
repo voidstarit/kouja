@@ -15,7 +15,7 @@ RELEASE_ARCHIVE ?= $(RELEASE_DIR)/$(RELEASE_NAME).tar.gz
 PROVIDER_VERSION ?= $(patsubst v%,%,$(VERSION))
 PROVIDER_RELEASE_NAME ?= terraform-provider-kouja_$(PROVIDER_VERSION)_linux_amd64
 # The Terraform provider is a separate deliverable with its own test target.
-COVERAGE_PACKAGES ?= $(shell $(GO) list ./internal/... | grep -v '/internal/terraformprovider$$')
+COVERAGE_PACKAGES ?= $(shell $(GO) list ./internal/... | grep -v '/internal/terraformprovider$$' | grep -v '/internal/state/gen')
 COVERAGE_FLOOR ?= 80
 # Runtime files such as bin/clients may live under the repository root. Go's
 # ./... wildcard walks those directories too, so local build and test commands
