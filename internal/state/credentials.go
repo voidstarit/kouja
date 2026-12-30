@@ -1,75 +1,33 @@
 package state
 
 import (
-	"database/sql"
 	"fmt"
 	"time"
 
+	jet "github.com/go-jet/jet/v2/sqlite"
 	"github.com/google/uuid"
+	"github.com/voidstarit/kouja/internal/state/gen/model"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
 )
-
-//nolint:gosec // SQL column list, not a credential
-const credentialColumns = `id, owner, volume_id, protocol, secret_ciphertext,
-	nonce, key_id, key_fingerprint, state, created_at, rotated_at`
-
-func scanCredential(row rowScanner) (Credential, error) {
-	var credential Credential
-	var rotatedAt sql.NullString
-	var createdAt string
-	if err := row.Scan(
-		&credential.ID,
-		&credential.Owner,
-		&credential.VolumeID,
-		&credential.Protocol,
-		&credential.SecretCiphertext,
-		&credential.Nonce,
-		&credential.KeyID,
-		&credential.KeyFingerprint,
-		&credential.State,
-		&createdAt,
-		&rotatedAt,
-	); err != nil {
-		return Credential{}, notFound(err)
-	}
-	var err error
-	if credential.CreatedAt, err = parseTime(createdAt); err != nil {
-		return Credential{}, err
-	}
-	if credential.RotatedAt, err = parseNullableTime(rotatedAt); err != nil {
-		return Credential{}, err
-	}
-	return credential, nil
-}
 
 func (tx *sqlTx) PutCredential(credential Credential) error {
 	if err := validateCredential(credential); err != nil {
 		return err
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO credentials (
-			id, owner, volume_id, protocol, secret_ciphertext, nonce,
-			key_id, key_fingerprint, state, created_at, rotated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			protocol = excluded.protocol,
-			secret_ciphertext = excluded.secret_ciphertext,
-			nonce = excluded.nonce,
-			key_id = excluded.key_id,
-			key_fingerprint = excluded.key_fingerprint,
-			state = excluded.state,
-			rotated_at = excluded.rotated_at`,
-		credential.ID,
-		credential.Owner,
-		credential.VolumeID,
-		credential.Protocol,
-		credential.SecretCiphertext,
-		credential.Nonce,
-		credential.KeyID,
-		credential.KeyFingerprint,
-		credential.State,
-		timeText(credential.CreatedAt),
-		nullableTime(credential.RotatedAt),
-	)
+	record := credentialToModel(credential)
+	stmt := table.Credentials.INSERT(table.Credentials.AllColumns).
+		MODEL(&record).
+		ON_CONFLICT(table.Credentials.ID).
+		DO_UPDATE(jet.SET(
+			table.Credentials.Protocol.SET(table.Credentials.EXCLUDED.Protocol),
+			table.Credentials.SecretCiphertext.SET(table.Credentials.EXCLUDED.SecretCiphertext),
+			table.Credentials.Nonce.SET(table.Credentials.EXCLUDED.Nonce),
+			table.Credentials.KeyID.SET(table.Credentials.EXCLUDED.KeyID),
+			table.Credentials.KeyFingerprint.SET(table.Credentials.EXCLUDED.KeyFingerprint),
+			table.Credentials.State.SET(table.Credentials.EXCLUDED.State),
+			table.Credentials.RotatedAt.SET(table.Credentials.EXCLUDED.RotatedAt),
+		))
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
@@ -77,20 +35,33 @@ func (tx *sqlTx) GetActiveCredential(owner, volumeID string) (Credential, error)
 	if err := validateOwnerVolume(owner, volumeID); err != nil {
 		return Credential{}, err
 	}
-	row := tx.tx.QueryRowContext(tx.ctx,
-		"SELECT "+credentialColumns+` FROM credentials
-		 WHERE owner = ? AND volume_id = ? AND state = 'active'
-		 ORDER BY created_at DESC LIMIT 1`,
-		owner, volumeID)
-	return scanCredential(row)
+	var record model.Credentials
+	err := jet.SELECT(table.Credentials.AllColumns).
+		FROM(table.Credentials).
+		WHERE(
+			table.Credentials.Owner.EQ(jet.String(owner)).
+				AND(table.Credentials.VolumeID.EQ(jet.String(volumeID))).
+				AND(table.Credentials.State.EQ(jet.String("active"))),
+		).
+		ORDER_BY(table.Credentials.CreatedAt.DESC()).
+		LIMIT(1).
+		QueryContext(tx.ctx, tx.tx, &record)
+	if err != nil {
+		return Credential{}, mapError(err)
+	}
+	return credentialFromModel(record)
 }
 
 func (tx *sqlTx) DeleteCredential(owner, volumeID string) error {
 	if err := validateOwnerVolume(owner, volumeID); err != nil {
 		return err
 	}
-	result, err := tx.tx.ExecContext(tx.ctx,
-		"DELETE FROM credentials WHERE owner = ? AND volume_id = ?", owner, volumeID)
+	result, err := table.Credentials.DELETE().
+		WHERE(
+			table.Credentials.Owner.EQ(jet.String(owner)).
+				AND(table.Credentials.VolumeID.EQ(jet.String(volumeID))),
+		).
+		ExecContext(tx.ctx, tx.tx)
 	if err != nil {
 		return mapError(err)
 	}
@@ -111,49 +82,74 @@ func (tx *sqlTx) PutAudit(audit Audit) error {
 	if audit.Timestamp.IsZero() {
 		audit.Timestamp = nowUTC()
 	}
-	if audit.ID > 0 {
-		_, err := tx.tx.ExecContext(tx.ctx, `
-			INSERT INTO audit (
-				id, timestamp, caller, operation_id, request_id, volume_id,
-				action, protocol, initiator, pre_state, post_state, result,
-				error_code, source_ip
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			audit.ID,
-			timeText(audit.Timestamp),
-			audit.Caller,
-			audit.OperationID,
-			nullableString(audit.RequestID),
-			nullableString(audit.VolumeID),
-			audit.Action,
-			nullableString(audit.Protocol),
-			nullableString(audit.Initiator),
-			nullableString(audit.PreState),
-			nullableString(audit.PostState),
-			audit.Result,
-			nullableString(audit.ErrorCode),
-			nullableString(audit.SourceIP),
-		)
-		return mapError(err)
-	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO audit (
-			timestamp, caller, operation_id, request_id, volume_id, action,
-			protocol, initiator, pre_state, post_state, result, error_code, source_ip
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		timeText(audit.Timestamp),
-		audit.Caller,
-		audit.OperationID,
-		nullableString(audit.RequestID),
-		nullableString(audit.VolumeID),
-		audit.Action,
-		nullableString(audit.Protocol),
-		nullableString(audit.Initiator),
-		nullableString(audit.PreState),
-		nullableString(audit.PostState),
-		audit.Result,
-		nullableString(audit.ErrorCode),
-		nullableString(audit.SourceIP),
+	var (
+		stmt jet.InsertStatement
+		err  error
 	)
+	if audit.ID > 0 {
+		stmt = table.Audit.INSERT(
+			table.Audit.ID,
+			table.Audit.Timestamp,
+			table.Audit.Caller,
+			table.Audit.OperationID,
+			table.Audit.RequestID,
+			table.Audit.VolumeID,
+			table.Audit.Action,
+			table.Audit.Protocol,
+			table.Audit.Initiator,
+			table.Audit.PreState,
+			table.Audit.PostState,
+			table.Audit.Result,
+			table.Audit.ErrorCode,
+			table.Audit.SourceIP,
+		).VALUES(
+			jet.Int64(audit.ID),
+			jet.String(timeText(audit.Timestamp)),
+			jet.String(audit.Caller),
+			jet.String(audit.OperationID),
+			nullableStringValue(audit.RequestID),
+			nullableStringValue(audit.VolumeID),
+			jet.String(audit.Action),
+			nullableStringValue(audit.Protocol),
+			nullableStringValue(audit.Initiator),
+			nullableStringValue(audit.PreState),
+			nullableStringValue(audit.PostState),
+			jet.String(audit.Result),
+			nullableStringValue(audit.ErrorCode),
+			nullableStringValue(audit.SourceIP),
+		)
+	} else {
+		stmt = table.Audit.INSERT(
+			table.Audit.Timestamp,
+			table.Audit.Caller,
+			table.Audit.OperationID,
+			table.Audit.RequestID,
+			table.Audit.VolumeID,
+			table.Audit.Action,
+			table.Audit.Protocol,
+			table.Audit.Initiator,
+			table.Audit.PreState,
+			table.Audit.PostState,
+			table.Audit.Result,
+			table.Audit.ErrorCode,
+			table.Audit.SourceIP,
+		).VALUES(
+			jet.String(timeText(audit.Timestamp)),
+			jet.String(audit.Caller),
+			jet.String(audit.OperationID),
+			nullableStringValue(audit.RequestID),
+			nullableStringValue(audit.VolumeID),
+			jet.String(audit.Action),
+			nullableStringValue(audit.Protocol),
+			nullableStringValue(audit.Initiator),
+			nullableStringValue(audit.PreState),
+			nullableStringValue(audit.PostState),
+			jet.String(audit.Result),
+			nullableStringValue(audit.ErrorCode),
+			nullableStringValue(audit.SourceIP),
+		)
+	}
+	_, err = stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
@@ -164,34 +160,47 @@ func (tx *sqlTx) PutAuditEvent(event AuditEvent) error {
 	if event.OperationID == "" {
 		event.OperationID = uuid.NewString()
 	}
-	_, err := tx.tx.ExecContext(tx.ctx, `
-		INSERT INTO audit (
-			timestamp, caller, operation_id, request_id, volume_id, action,
-			protocol, initiator, pre_state, post_state, result, error_code,
-			source_ip, resource_type, resource_id, role, name, detail
-		) VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		timeText(nowUTC()),
-		event.CallerOwner,
-		event.OperationID,
-		nullableString(event.RequestID),
-		event.Action,
-		event.Result,
-		nullableString(event.ErrorCode),
-		nullableString(event.RemoteAddr),
-		nullableString(event.ResourceType),
-		nullableString(event.ResourceID),
-		nullableString(event.Role),
-		nullableString(event.Name),
-		nullableString(event.Detail),
+	stmt := table.Audit.INSERT(
+		table.Audit.Timestamp,
+		table.Audit.Caller,
+		table.Audit.OperationID,
+		table.Audit.RequestID,
+		table.Audit.Action,
+		table.Audit.Result,
+		table.Audit.ErrorCode,
+		table.Audit.SourceIP,
+		table.Audit.ResourceType,
+		table.Audit.ResourceID,
+		table.Audit.Role,
+		table.Audit.Name,
+		table.Audit.Detail,
+	).VALUES(
+		jet.String(timeText(nowUTC())),
+		jet.String(event.CallerOwner),
+		jet.String(event.OperationID),
+		nullableStringValue(event.RequestID),
+		jet.String(event.Action),
+		jet.String(event.Result),
+		nullableStringValue(event.ErrorCode),
+		nullableStringValue(event.RemoteAddr),
+		nullableStringValue(event.ResourceType),
+		nullableStringValue(event.ResourceID),
+		nullableStringValue(event.Role),
+		nullableStringValue(event.Name),
+		nullableStringValue(event.Detail),
 	)
+	_, err := stmt.ExecContext(tx.ctx, tx.tx)
 	return mapError(err)
 }
 
 func (tx *sqlTx) DeleteAuditBefore(before time.Time) (int64, error) {
-	result, err := tx.tx.ExecContext(tx.ctx,
-		`DELETE FROM audit WHERE id IN (
-			SELECT id FROM audit WHERE timestamp < ? ORDER BY timestamp LIMIT 100
-		)`, timeText(before))
+	subquery := table.Audit.SELECT(table.Audit.ID).
+		WHERE(table.Audit.Timestamp.LT(jet.String(timeText(before)))).
+		ORDER_BY(table.Audit.Timestamp.ASC()).
+		LIMIT(100)
+	result, err := table.Audit.DELETE().
+		WHERE(table.Audit.ID.IN(subquery)).
+		ExecContext(tx.ctx, tx.tx)
 	if err != nil {
 		return 0, mapError(err)
 	}

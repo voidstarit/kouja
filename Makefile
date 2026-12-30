@@ -15,14 +15,14 @@ RELEASE_ARCHIVE ?= $(RELEASE_DIR)/$(RELEASE_NAME).tar.gz
 PROVIDER_VERSION ?= $(patsubst v%,%,$(VERSION))
 PROVIDER_RELEASE_NAME ?= terraform-provider-kouja_$(PROVIDER_VERSION)_linux_amd64
 # The Terraform provider is a separate deliverable with its own test target.
-COVERAGE_PACKAGES ?= $(shell $(GO) list ./internal/... | grep -v '/internal/terraformprovider$$')
+COVERAGE_PACKAGES ?= $(shell $(GO) list ./internal/... | grep -v '/internal/terraformprovider$$' | grep -v '/internal/state/gen')
 COVERAGE_FLOOR ?= 80
 # Runtime files such as bin/clients may live under the repository root. Go's
 # ./... wildcard walks those directories too, so local build and test commands
 # use explicit source package roots instead.
 GO_PACKAGES ?= ./api/... ./cmd/... ./gen/... ./hack/... ./internal/... ./test/...
 
-.PHONY: all binaries release build build-go ui clean-assets test test-bdd lint proto generate tools integration e2e fault perf upgrade coverage coverage-check csi-sanity phase0 build-provider test-provider provider-acceptance
+.PHONY: all binaries release build build-go ui clean-assets test test-bdd lint proto generate state-models tools integration e2e fault perf upgrade coverage coverage-check csi-sanity phase0 build-provider test-provider provider-acceptance
 
 # Release layout: build the embedded UI and all command binaries in bin/.
 all: binaries
@@ -104,6 +104,13 @@ generate:
 	$(CONTROLLER_GEN) object:headerFile=hack/boilerplate.go.txt paths=./api/...
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=deploy/kubernetes
 	mv deploy/kubernetes/kouja.io_koujavolumeplacements.yaml deploy/kubernetes/crd-koujavolumeplacement.yaml
+
+state-models:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		$(GO) run ./hack/state-jet-schema "$$tmp/state.db"; \
+		$(GO) run github.com/go-jet/jet/v2/cmd/jet@v2.14.0 \
+			-source=sqlite -dsn="file://$$tmp/state.db" \
+			-path=./internal/state/gen -ignore-tables=sqlite_sequence
 
 tools:
 	$(GO) install github.com/bufbuild/buf/cmd/buf@v1.47.0

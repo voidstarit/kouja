@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	jet "github.com/go-jet/jet/v2/sqlite"
+	"github.com/voidstarit/kouja/internal/state/gen/table"
 	_ "modernc.org/sqlite"
 )
 
@@ -21,7 +23,7 @@ var (
 	ErrSchemaNewer = errors.New("state: database schema is newer than the binary")
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 // Store owns the SQLite database. A Store is safe for concurrent use.
 type Store struct {
@@ -97,30 +99,45 @@ func sqliteDSN(path string) string {
 }
 
 func (s *Store) checkIntegrity(ctx context.Context) error {
-	var result string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
+	// PRAGMA statements cannot be expressed with the Jet DSL.
+	var result struct {
+		IntegrityCheck string
+	}
+	stmt := jet.RawStatement("PRAGMA integrity_check")
+	if err := stmt.QueryContext(ctx, s.db, &result); err != nil {
 		return fmt.Errorf("state: integrity check: %w", err)
 	}
-	if !strings.EqualFold(result, "ok") {
-		return fmt.Errorf("state: integrity check failed: %s", result)
+	if !strings.EqualFold(result.IntegrityCheck, "ok") {
+		return fmt.Errorf("state: integrity check failed: %s", result.IntegrityCheck)
 	}
 	return nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("state: acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Schema DDL and the migration bootstrap table must run as raw DDL.
+	if _, err := jet.RawStatement(`
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY,
 			applied_at TEXT NOT NULL
-		)`); err != nil {
+		)`).ExecContext(ctx, conn); err != nil {
 		return fmt.Errorf("state: create migrations table: %w", err)
 	}
 
-	var current int
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
+	var versionRow struct {
+		Current int32
+	}
+	if err := jet.SELECT(jet.COALESCE(jet.MAX(table.SchemaMigrations.Version), jet.Int64(0)).AS("current")).
+		FROM(table.SchemaMigrations).
+		QueryContext(ctx, conn, &versionRow); err != nil {
 		return fmt.Errorf("state: read schema version: %w", err)
 	}
+	current := int(versionRow.Current)
 	if current > schemaVersion {
 		return fmt.Errorf("%w: database version %d, binary version %d", ErrSchemaNewer, current, schemaVersion)
 	}
@@ -133,37 +150,86 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 
+	rebuildPragmas := false
+	defer func() {
+		if rebuildPragmas {
+			_, _ = jet.RawStatement("PRAGMA legacy_alter_table = OFF").ExecContext(context.Background(), conn)
+			_, _ = jet.RawStatement("PRAGMA foreign_keys = ON").ExecContext(context.Background(), conn)
+		}
+	}()
+
 	for version := current + 1; version <= schemaVersion; version++ {
 		statements, ok := migrations[version]
 		if !ok {
 			return fmt.Errorf("state: missing migration %d", version)
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		rebuild := migrationRebuildsTables(version)
+		if rebuild {
+			if _, err := jet.RawStatement("PRAGMA foreign_keys = OFF").ExecContext(ctx, conn); err != nil {
+				return fmt.Errorf("state: disable foreign keys for migration %d: %w", version, err)
+			}
+			if _, err := jet.RawStatement("PRAGMA legacy_alter_table = ON").ExecContext(ctx, conn); err != nil {
+				return fmt.Errorf("state: enable legacy alter table for migration %d: %w", version, err)
+			}
+			rebuildPragmas = true
+		}
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("state: begin migration %d: %w", version, err)
 		}
-		ok = false
-		defer func() {
-			if !ok {
-				_ = tx.Rollback()
+		committed := false
+		func() {
+			defer func() {
+				if !committed {
+					_ = tx.Rollback()
+				}
+			}()
+			for _, statement := range statements {
+				if _, err = jet.RawStatement(statement).ExecContext(ctx, tx); err != nil {
+					return
+				}
+			}
+			_, err = table.SchemaMigrations.INSERT(table.SchemaMigrations.Version, table.SchemaMigrations.AppliedAt).
+				VALUES(jet.Int64(int64(version)), jet.String(time.Now().UTC().Format(time.RFC3339Nano))).
+				ExecContext(ctx, tx)
+			if err != nil {
+				return
+			}
+			err = tx.Commit()
+			if err == nil {
+				committed = true
 			}
 		}()
-		for _, statement := range statements {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return fmt.Errorf("state: apply migration %d: %w", version, err)
+		if err != nil {
+			return fmt.Errorf("state: apply migration %d: %w", version, err)
+		}
+		if rebuild {
+			if _, err := jet.RawStatement("PRAGMA legacy_alter_table = OFF").ExecContext(ctx, conn); err != nil {
+				return fmt.Errorf("state: restore alter table mode: %w", err)
+			}
+			if _, err := jet.RawStatement("PRAGMA foreign_keys = ON").ExecContext(ctx, conn); err != nil {
+				return fmt.Errorf("state: re-enable foreign keys: %w", err)
+			}
+			rebuildPragmas = false
+			var violations []struct {
+				Table  string
+				RowID  int64
+				Parent string
+				FkID   int64
+			}
+			if err := jet.RawStatement("PRAGMA foreign_key_check").QueryContext(ctx, conn, &violations); err != nil {
+				return fmt.Errorf("state: verify foreign keys after migration %d: %w", version, err)
+			}
+			if len(violations) > 0 {
+				return fmt.Errorf("state: migration %d left %d foreign key violations", version, len(violations))
 			}
 		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-			version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("state: record migration %d: %w", version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("state: commit migration %d: %w", version, err)
-		}
-		ok = true
 	}
 	return nil
+}
+
+func migrationRebuildsTables(version int) bool {
+	return version == 3
 }
 
 func (s *Store) Close() error {
@@ -246,8 +312,10 @@ func vacuumInto(ctx context.Context, db *sql.DB, destination string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("state: inspect backup destination: %w", err)
 	}
+	// VACUUM INTO cannot bind its destination filename, so escape the path
+	// and isolate it as a raw statement.
 	quoted := strings.ReplaceAll(destination, "'", "''")
-	if _, err := db.ExecContext(ctx, "VACUUM INTO '"+quoted+"'"); err != nil { //nolint:gosec // SQLite VACUUM INTO cannot bind a filename; the value is quote-escaped
+	if _, err := jet.RawStatement("VACUUM INTO '"+quoted+"'").ExecContext(ctx, db); err != nil { //nolint:gosec // SQLite VACUUM INTO cannot bind a filename; the value is quote-escaped
 		return fmt.Errorf("state: vacuum into %q: %w", destination, err)
 	}
 	file, err := os.OpenFile(destination, os.O_RDONLY, 0) //nolint:gosec // destination is the validated backup output

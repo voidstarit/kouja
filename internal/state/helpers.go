@@ -2,12 +2,12 @@ package state
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
+
+	"github.com/go-jet/jet/v2/qrm"
 )
 
 const dbTimeLayout = time.RFC3339Nano
@@ -16,7 +16,7 @@ func mapError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, qrm.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	message := strings.ToLower(err.Error())
@@ -30,13 +30,6 @@ func mapError(err error) error {
 	return err
 }
 
-func notFound(err error) error {
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	return mapError(err)
-}
-
 func nowUTC() time.Time {
 	return time.Now().UTC()
 }
@@ -45,102 +38,11 @@ func timeText(value time.Time) string {
 	return value.UTC().Format(dbTimeLayout)
 }
 
-func parseTime(value string) (time.Time, error) {
-	parsed, err := time.Parse(dbTimeLayout, value)
-	if err != nil {
-		parsed, err = time.Parse(time.RFC3339, value)
-	}
-	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: invalid timestamp %q: %v", ErrInvalid, value, err)
-	}
-	return parsed.UTC(), nil
-}
-
-func nullableTime(value *time.Time) any {
-	if value == nil {
+func nullableStringValue(value string) any {
+	if value == "" {
 		return nil
 	}
-	return timeText(*value)
-}
-
-func parseNullableTime(value sql.NullString) (*time.Time, error) {
-	if !value.Valid {
-		return nil, nil
-	}
-	parsed, err := parseTime(value.String)
-	if err != nil {
-		return nil, err
-	}
-	return &parsed, nil
-}
-
-func boolInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
-}
-
-func intBool(value int64) bool {
-	return value != 0
-}
-
-func stringOrEmpty(value sql.NullString) string {
-	if value.Valid {
-		return value.String
-	}
-	return ""
-}
-
-func nullableInt32(value sql.NullInt64) int32 {
-	if !value.Valid || value.Int64 < 0 || value.Int64 > math.MaxInt32 {
-		return 0
-	}
-	return int32(value.Int64)
-}
-
-func encodeStrings(values []string) (any, error) {
-	if values == nil {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(values)
-	if err != nil {
-		return nil, fmt.Errorf("%w: encode string list: %v", ErrInvalid, err)
-	}
-	return string(encoded), nil
-}
-
-func decodeStrings(value sql.NullString) ([]string, error) {
-	if !value.Valid || value.String == "" {
-		return nil, nil
-	}
-	var decoded []string
-	if err := json.Unmarshal([]byte(value.String), &decoded); err != nil {
-		return nil, fmt.Errorf("%w: decode string list: %v", ErrInvalid, err)
-	}
-	return decoded, nil
-}
-
-func encodeMap(values map[string]string) (any, error) {
-	if values == nil {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(values)
-	if err != nil {
-		return nil, fmt.Errorf("%w: encode string map: %v", ErrInvalid, err)
-	}
-	return string(encoded), nil
-}
-
-func decodeMap(value sql.NullString) (map[string]string, error) {
-	if !value.Valid || value.String == "" {
-		return nil, nil
-	}
-	var decoded map[string]string
-	if err := json.Unmarshal([]byte(value.String), &decoded); err != nil {
-		return nil, fmt.Errorf("%w: decode string map: %v", ErrInvalid, err)
-	}
-	return decoded, nil
+	return value
 }
 
 func validateOwnerVolume(owner, volumeID string) error {
